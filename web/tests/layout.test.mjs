@@ -54,3 +54,35 @@ test('A changed palette invalidates only outputs that depend on that input',()=>
   assert.deepEqual([...after.stale],['sheet']);
   assert.equal(after.nodes.image.work_key,'new-image');
 });
+
+import {priorVersions} from '../src/live.ts';
+test('Node versions ignore other targets, empty results and identical outputs but retain reversions',()=>{
+  const run=(started_at,hash,status='succeeded',pipeline_id='drawing')=>({
+    started_at,pipeline_id,nodes:{shape:{status,work_key:started_at,outputs:{rgba:{png_sha256:hash}}},
+      unrelated:{status:'succeeded',outputs:{rgba:{png_sha256:started_at}}}},
+  });
+  const runs=[run('9','new'),run('8','new','cached'),run('7','ignored','blocked'),
+    run('6','ignored','succeeded','other'),run('5','old'),run('4','old'),run('3','new')];
+  const dates=priorVersions(runs,'drawing','shape',runs[0].nodes.shape).map(v=>v.run.started_at);
+  assert.deepEqual(dates,['4','3']);
+  assert.deepEqual(priorVersions(runs,'drawing','shape',runs[4].nodes.shape,'5').map(v=>v.run.started_at),['3']);
+});
+
+test('A revised prompt keeps the last paid image visible until a matching image succeeds',()=>{
+  const graph={topo_order:['prompt','paint'],nodes:{
+    prompt:{execution_class:'loader',bindings:{}},paint:{uses:'provider',bindings:{prompt:[{node:'prompt'}]}},
+  }};
+  const run=(key,status,png)=>({graph,nodes:{prompt:{work_key:key},
+    paint:{work_key:key+'-paint',status,preview_png_sha256:png}}});
+  const original=run('old','succeeded','original');
+  const keys={prompt:'edited'};
+  for(const earlier of [[],[run('edited','prepared',null)],[run('edited','failed',null)]]){
+    const view=liveOutputs(graph,[...earlier,original],keys);
+    assert.equal(view.previews.paint.preview_png_sha256,'original');
+    assert.ok(view.stale.has('paint'));
+    assert.notEqual(view.nodes.paint?.preview_png_sha256,'original');
+  }
+  const refreshed=liveOutputs(graph,[run('edited','succeeded','new'),original],keys);
+  assert.ok(!refreshed.stale.has('paint'));
+  assert.equal(refreshed.previews.paint.preview_png_sha256,'new');
+});

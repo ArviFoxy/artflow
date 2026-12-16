@@ -74,7 +74,7 @@ export interface NodeRunRecord {
   request_digest: string | null;
   change_reasons: string[];
   elapsed_ms: number;
-  outputs: Record<string, { kind: string; png_sha256?: string; width?: number; height?: number }>;
+  outputs: Record<string, { kind: string; png_sha256?: string; json_sha256?: string; width?: number; height?: number }>;
   preview_png_sha256: string | null;
   metrics: Record<string, unknown>;
   diagnostics: Diagnostic[];

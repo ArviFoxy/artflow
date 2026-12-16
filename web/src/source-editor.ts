@@ -27,13 +27,19 @@ export class SourceEditor extends LitElement {
   private color=false;
   private editor?:EditorView;
 
-  private close(){
+  private reset(){
     if(this.saving)return;
-    if(this.initial!==this.draft && !window.confirm('Discard your unsaved changes?'))return;
-    this.dispatchEvent(new CustomEvent('dismiss'));
+    this.dispatchEvent(new CustomEvent('reset-draft'));
+  }
+  private notify(){
+    const dirty=this.saving || this.draft!==this.initial || !!this.error;
+    this.dispatchEvent(new CustomEvent('dirty',{detail:{dirty,saving:this.saving}}));
+  }
+  protected updated(){
+    if(this.isConnected)this.notify();
   }
   private protect=(e:BeforeUnloadEvent)=>{
-    if(this.initial!==this.draft){e.preventDefault(); e.returnValue=true;}
+    if(this.saving || this.initial!==this.draft){e.preventDefault(); e.returnValue=true;}
   };
   disconnectedCallback(){
     window.removeEventListener('beforeunload',this.protect);
@@ -42,7 +48,6 @@ export class SourceEditor extends LitElement {
   }
   async firstUpdated(){
     window.addEventListener('beforeunload',this.protect);
-    this.querySelector('dialog')!.showModal();
     try {
       const res=await fetch(this.endpoint,{cache:'no-store'});
       const src=await res.json();
@@ -60,9 +65,9 @@ export class SourceEditor extends LitElement {
             }))),
             EditorView.updateListener.of(update=>{if(update.docChanged)this.setYaml(update.state.doc.toString());})
           ]});
-        this.editor.focus();
+
       }
-      this.querySelector('textarea')?.focus();
+
     }catch(e){this.message=String(e);}
   }
   private setYaml(value:string){
@@ -87,6 +92,7 @@ export class SourceEditor extends LitElement {
         'X-Artflow-Session':document.querySelector<HTMLMetaElement>('meta[name="artflow-session"]')?.content??''
       },body:JSON.stringify({revision:this.source.revision,value})});
       if(!res.ok) throw Error(res.headers.get('content-type')?.includes('application/json')?(await res.json()).error:await res.text());
+      this.initial=this.draft;
       this.dispatchEvent(new CustomEvent('saved',{detail:this.source.file}));
     }catch(e){this.message=String(e);}
     finally{this.saving=false;}
@@ -94,17 +100,15 @@ export class SourceEditor extends LitElement {
   render(){
     const src=this.source;
     const changed=this.initial!==this.draft;
-    return html`<dialog class="edit-dialog" aria-label=${this.heading} @cancel=${(e:Event)=>{e.preventDefault();this.close()}}>
-      <header><div><strong>${this.heading}</strong><div class="source-file">${src?.file}</div></div>
-        <button aria-label="Close editor" @click=${this.close}>&times;</button>
-      </header>
+    return html`<div class="edit-inline">
+      <div class="source-file">${src?.file}</div>
       <div class="edit-body" ?inert=${this.saving}>
       ${!src ? nothing : this.color
         ? html`<color-studio .initial=${src.value} .swatches=${this.swatches} @picked=${(e:CustomEvent)=>{
           this.error=e.detail?'':'Enter a six-digit hex color';
           if(e.detail)this.draft=e.detail;
         }}></color-studio>`
-        : src.text ? html`<textarea aria-label="Source text" .value=${this.initial}
+        : src.text ? html`<textarea aria-label=${this.heading} .value=${this.initial}
            @input=${(e:Event)=>this.draft=(e.target as HTMLTextAreaElement).value}></textarea>`
         : html`<div class="yaml-editor"></div>`}
       ${changed&&!this.color?html`<details><summary>Review changes</summary>
@@ -112,10 +116,10 @@ export class SourceEditor extends LitElement {
       </details>`:nothing}
       </div>
       ${this.error||this.message?html`<p role="alert">${this.error||this.message}</p>`:nothing}
-      <footer>
-        <button ?disabled=${this.saving} @click=${this.close}>Cancel</button>
+      ${changed||this.error?html`<footer>
+        <button ?disabled=${this.saving} @click=${this.reset}>Discard</button>
         <button class="primary" ?disabled=${!changed||!!this.error||this.saving} @click=${this.save}>${this.saving?'Saving...':'Save & commit'}</button>
-      </footer>
-    </dialog>`;
+      </footer>`:nothing}
+    </div>`;
   }
 }

@@ -1,4 +1,6 @@
-import {liveOutputs} from './live';
+import {keyed} from 'lit/directives/keyed.js';
+import {diffLines} from 'diff';
+import {liveOutputs, priorVersions, type Version} from './live';
 import { LitElement, html, nothing, svg } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import './styles.css';
@@ -73,18 +75,20 @@ export class ArtflowApp extends LitElement {
   private pointerDownX = 0;
   private pointerDownY = 0;
   private hasAutoFitted = false;
+  private followFit = true;
+  private resize = new ResizeObserver(()=>{if(this.followFit)this.fitGraph();});
+  firstUpdated(){this.resize.observe(this.querySelector('.canvas-wrap')!);}
 
   @state() private previewScale: 'fit' | '1x' | '2x' | '4x' | '8x' = 'fit';
   @state() private previewBg: 'checker' | 'dark' | 'light' | 'game' = 'checker';
-  @state() private compareRunId = '';
-  @state() private diffSheetSha: string | null = null;
-  @state() private diffMetrics: Record<string, unknown> | null = null;
+  @state() private versionId = '';
+  @state() private versionContent?: ContentPreview;
+  @state() private versionError = '';
 
   private sse: EventSource | null = null;
   private onKeyDownBound = (e: KeyboardEvent) => {
-    if (e.key === 'Escape' && !this.editing) {
-      this.sidebarTab = 'inspector';
-      this.selectedNodeId = null;
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      this.selectNode(null);
     }
   };
 
@@ -99,9 +103,11 @@ export class ArtflowApp extends LitElement {
     super.disconnectedCallback();
     window.removeEventListener('keydown', this.onKeyDownBound);
     this.sse?.close();
+    this.resize.disconnect();
   }
 
   private stale = new Set<string>();
+  private previews:Record<string,NodeRunRecord>={};
   private live:Record<string,NodeRunRecord>={};
   private refreshId = 0;
   private async loadAll() {
@@ -154,9 +160,10 @@ export class ArtflowApp extends LitElement {
       const runs=this.runs.filter(r=>r.pipeline_id===this.selectedPipeline && r.provenance.worktree===this.project?.provenance.worktree);
       const live=liveOutputs(pipe,runs,this.project.source_keys[this.selectedPipeline] ?? {});
       this.live=live.nodes;
+      this.previews=live.previews;
       this.stale=live.stale;
       this.activeRunId=runs[0]?.run_id ?? null;
-    } else this.stale=new Set();
+    } else {this.stale=new Set();this.previews={};}
     const run = this.activeRun();
     const sizes: Record<string, NodeSize> = {};
     for (const id of pipe.topo_order) {
@@ -168,7 +175,7 @@ export class ArtflowApp extends LitElement {
       if (ver !== this.layoutVersion) return;
       this.layout = res;
       this.layoutError = null;
-      if (autoFit) {
+      if (autoFit || this.followFit) {
         await this.updateComplete;
         this.fitGraph();
         this.hasAutoFitted = true;
@@ -202,6 +209,10 @@ export class ArtflowApp extends LitElement {
 
   private handleEvent(ev: StoreEvent) {
     if (ev.pipeline_id !== this.selectedPipeline) return;
+    if(ev.kind==='source_saved' && !this.snapshot) {
+      this.confirmation=null;
+      if (!this.dirty && ev.node_id===this.selectedNodeId) this.resetDraft();
+    }
     if (ev.kind === 'node_started' && ev.node_id) {
       const next = new Set(this.runningNodes);
       next.add(ev.node_id);
@@ -246,10 +257,7 @@ export class ArtflowApp extends LitElement {
     this.selectedPipeline = run.pipeline_id;
     this.selectedNodeId = null;
     this.confirmation = null;
-    this.compareRunId = '';
-    this.diffSheetSha = null;
-    this.diffMetrics = null;
-    this.snapshot = live ? null : {};
+    this.versionId='';
     window.history.replaceState({}, '', live ? '/' : `/runs/${run.run_id}`);
     if (!live) {
       const detail = await fetch(`/api/v1/runs/${encodeURIComponent(run.run_id)}`).then(r=>r.json());
@@ -259,32 +267,12 @@ export class ArtflowApp extends LitElement {
     await this.recomputeLayout(true);
   }
 
-  private async runComparison(otherRunId: string) {
-    this.compareRunId = otherRunId;
-    this.diffSheetSha = null;
-    this.diffMetrics = null;
-    const cur = this.activeRun();
-    if (!cur || !otherRunId) return;
-    const res = await fetch(
-      `/api/v1/diff?a=${encodeURIComponent(otherRunId)}&b=${encodeURIComponent(cur.run_id)}`
-    );
-    if (res.ok) {
-      const data = (await res.json()) as {
-        report: { image_diff_metrics?: Record<string, unknown> };
-        diff_sheet_sha256: string | null;
-      };
-      this.diffSheetSha = data.diff_sheet_sha256;
-      this.diffMetrics = data.report.image_diff_metrics ?? null;
-    }
-  }
-
   private nodePreviewUrl(node: ResolvedNode, rec: NodeRunRecord | undefined): string | null {
     if (!this.snapshot && node.uses === 'core.load_png@1') {
       return `/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(node.id)}/source-png`;
     }
-    if (rec?.preview_png_sha256) {
-      return `/api/v1/blobs/${rec.preview_png_sha256}/png`;
-    }
+    const image=rec?.preview_png_sha256 ?? this.previews[node.id]?.preview_png_sha256;
+    if(image)return `/api/v1/blobs/${image}/png`;
     return null;
   }
 
@@ -297,7 +285,7 @@ export class ArtflowApp extends LitElement {
     const preview = this.content(node);
     if (!preview) return nothing;
     if (preview.kind === 'color') {
-      return html`<div class="swatch-bar" style="background:${preview.hex}">${preview.hex}</div>`;
+      return html`<div class="swatch-bar" style="background:${preview.hex}"><span>${preview.hex}</span></div>`;
     }
     return html`<pre class="node-content ${preview.kind}" tabindex="0"
       @wheel=${(event: WheelEvent) => {
@@ -315,7 +303,7 @@ export class ArtflowApp extends LitElement {
       node.uses === 'image.scale_sheet@1' ||
       node.uses === 'image.diff@1';
     const isRef = node.uses === 'core.load_png@1';
-    const w = isWide ? WIDE_CARD_W : isRef ? 156 : content?.kind === 'text' ? 300 : BASE_CARD_W;
+    const w = isWide ? WIDE_CARD_W : isRef ? 172 : content?.kind === 'text' ? 300 : BASE_CARD_W;
     const sockRows = Math.max(node.inputs.length, node.outputs.length, 1);
     const headerAndSocks = 28 + 10 + sockRows * 19;
     let thumbH = 0;
@@ -340,6 +328,7 @@ export class ArtflowApp extends LitElement {
   }
 
   private zoomAround(nextZoomRaw: number, anchorX: number, anchorY: number) {
+    this.followFit=false;
     const nextZoom = Math.max(0.18, Math.min(2.5, nextZoomRaw));
     const ratio = nextZoom / this.zoom;
     this.panX = anchorX - (anchorX - this.panX) * ratio;
@@ -368,6 +357,7 @@ export class ArtflowApp extends LitElement {
 
   private onCanvasMouseMove(e: MouseEvent) {
     if (!this.dragging) return;
+    if(Math.hypot(e.clientX-this.pointerDownX,e.clientY-this.pointerDownY)>4)this.followFit=false;
     this.panX = e.clientX - this.dragStartX;
     this.panY = e.clientY - this.dragStartY;
   }
@@ -377,8 +367,7 @@ export class ArtflowApp extends LitElement {
     this.dragging = false;
     const moved = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
     if (moved < 5 && !(e.target as HTMLElement).closest('.node-card') && !(e.target as HTMLElement).closest('.canvas-hud')) {
-      this.selectedNodeId = null;
-      this.sidebarTab = "inspector";
+      this.selectNode(null);
     }
   }
 
@@ -399,6 +388,7 @@ export class ArtflowApp extends LitElement {
     if (!layout || !wrap) return;
     const rect = wrap.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
+    this.followFit=true;
     const pad = 24;
     const sx = (rect.width - pad * 2) / layout.width;
     const sy = (rect.height - pad * 2) / layout.height;
@@ -431,9 +421,9 @@ export class ArtflowApp extends LitElement {
             edge.from_node === this.selectedNodeId ||
             edge.to_node === this.selectedNodeId;
           const strokeWidth =
-            this.selectedNodeId && isRelated ? 3.2 : edgeChanged ? 2.6 : 1.9;
+            this.selectedNodeId && isRelated ? 3.6 : composed ? 3 : 2;
           const strokeOpacity = isRelated ? (edgeChanged ? 0.95 : 0.65) : 0.14;
-          const dash = composed ? '6 5' : 'none';
+          const dash = composed ? '1 7' : 'none';
           return svg`<path d="${pathD}" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-opacity="${strokeOpacity}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round">${
             composed ? svg`<title>Composed via hidden: ${viaHidden.join(' -> ')}</title>` : nothing
           }</path>`;
@@ -454,20 +444,23 @@ export class ArtflowApp extends LitElement {
       (rec.change_reasons ?? []).some((r) => r.startsWith('changed'));
     const catClass = `cat-${node.category.toLowerCase()}`;
     const previewUrl = this.nodePreviewUrl(node, rec);
+    const stale=this.stale.has(node.id) && this.previews[node.id];
 
 
     return html`
       <div
-        class="node-card status-${status} ${selected ? 'selected' : ''} ${isChangedRoot ? 'changed-root' : ''} ${node.hidden ? 'hidden-node-revealed' : ''}"
+        title=${stale?"Last rendered image. Inputs have changed.":nothing}
+        class="node-card ${stale?'stale':''} status-${status} ${selected ? 'selected' : ''} ${isChangedRoot ? 'changed-root' : ''} ${node.hidden ? 'hidden-node-revealed' : ''}"
+        tabindex="0" role="button" aria-label=${node.title}
+        @keydown=${(e:KeyboardEvent)=>{if(e.key==='Enter')this.selectNode(node.id);}}
         data-node=${node.id} style="left:${rect.x}px; top:${rect.y}px; width:${rect.w}px; height:${rect.h}px;"
         @click=${(e: MouseEvent) => {
           e.stopPropagation();
-          this.selectedNodeId = node.id; this.confirmation = null; this.runMessage = "";
-          this.sidebarTab = 'inspector';
+          this.selectNode(node.id);
         }}
       >
         <div class="node-head ${catClass}">
-          <span class="node-title" title="${node.title} (${node.uses})">${node.title}</span>
+          <span class="node-title" title="${node.title}">${node.title}</span>
           <span class="status-dot ${status}" title="${status.replace('_', ' ')}"></span>
         </div>
 
@@ -513,7 +506,7 @@ export class ArtflowApp extends LitElement {
   @state() private confirmation: {node:string; mode:string; prep:PrepRecord; prompt:string} | null = null;
 
   private async executeNode(node: ResolvedNode, mode: string, confirm = false) {
-    if (this.busy) return;
+    if (this.busy || this.dirty || this.snapshot) return;
     const pending = this.confirmation;
     this.busy = true;
     this.confirmation = null;
@@ -558,6 +551,7 @@ export class ArtflowApp extends LitElement {
       ${pending.prep.matching_attempts.length ? html`<p>History already contains ${pending.prep.matching_attempts.length} attempts with these inputs.</p>` : nothing}
       <div class="actions"><button @click=${()=>this.confirmation=null}>Cancel</button>
         <button class="primary" @click=${()=>this.executeNode(node,pending.mode,true)}>Confirm paid run</button></div></div>`;
+    if (this.dirty) return nothing;
     const disabled = this.busy || (paid && !this.project?.paid_enabled);
     return html`<div class="actions">
       <button class="primary" ?disabled=${disabled} @click=${()=>this.executeNode(node,'single')}>Run</button>
@@ -567,27 +561,148 @@ export class ArtflowApp extends LitElement {
     ${this.busy || this.runMessage ? html`<p role="status">${this.busy?'Running...':this.runMessage}</p>`:nothing}`;
   }
 
-  @state() private editing: ResolvedNode | null = null;
-  private async openEditor(node:ResolvedNode) {
-    await import('./source-editor');
-    this.confirmation = null;
-    this.editing = node;
+  private dirty = false;
+  private saving = false;
+  @state() private editorVersion = 0;
+  private resetDraft() {
+    this.dirty=false;
+    this.saving=false;
+    this.editorVersion++;
   }
-  private editActions(node: ResolvedNode, pipe:ResolvedPipeline) {
-    if(this.snapshot) return nothing;
-    const sources = node.uses === 'text.concat@1'
-      ? node.bindings.parts.map(ref=>pipe.nodes[ref.node]).filter(n=>n.uses==='core.load_text@1')
-      : [node];
-    return sources.map(n=>{
-      const label=n.uses==='core.load_text@1'?'Edit '+n.title
-        : n.uses==='core.load_yaml@1' ? (this.content(n)?.kind==='color'?'Edit color':'Edit YAML')
-        : n.execution_class!=='loader' && Object.keys(n.params).length ? 'Edit parameters' : null;
-      if(!label) return nothing;
-      return html`<button class="edit-source" ?disabled=${this.busy} @click=${()=>this.openEditor(n)}>
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
-          <path d="m15 5 4 4M4 16 17 3a2.8 2.8 0 0 1 4 4L8 20l-5 1z"/>
-        </svg>${label}</button>`;
+  private canLeave(){
+    if (this.saving || (this.dirty && !window.confirm('Discard your unsaved changes?'))) return false;
+    this.resetDraft();
+    return true;
+  }
+  private selectNode(id:string|null) {
+    if(id===this.selectedNodeId && this.sidebarTab==='inspector')return;
+    if(!this.canLeave())return;
+    this.selectedNodeId=id;
+    this.sidebarTab='inspector';
+    this.runMessage='';
+    this.confirmation=null;
+    this.previewScale='fit';
+    this.versionId='';
+    void this.updateComplete.then(()=>{
+      const panel=this.querySelector('.panel-body');
+      if(panel)panel.scrollTop=0;
+      const n=id && this.layout?.nodes[id];
+      const wrap=this.querySelector('.canvas-wrap');
+      if(n&&wrap&&!this.followFit){
+        const dx=wrap.clientWidth-30-this.panX-(n.x+n.w)*this.zoom;
+        this.panX+=Math.max(24-this.panX-n.x*this.zoom,Math.min(0,dx));
+      }
     });
+  }
+
+  private editorModule?: Promise<unknown>;
+  private renderSource(node:ResolvedNode,pipe:ResolvedPipeline){
+    if(this.snapshot)return this.renderContent(node);
+    if(node.uses==='text.concat@1')return html`
+      <div class="source-links">${node.bindings.parts.map(({node:id})=>html`
+        <button @click=${()=>this.selectNode(id)}>${pipe.nodes[id].title} &nearr;</button>`)}</div>
+      ${this.renderContent(node)}`;
+    const editable=node.execution_class==='loader'
+      ? ['core.load_text@1','core.load_yaml@1'].includes(node.uses)
+      : Object.keys(node.params).length>0;
+    if(!editable)return nothing;
+    this.editorModule ??= import('./source-editor');
+    const url=`/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(node.id)}/source`;
+    const editor=keyed(url+this.editorVersion,html`<source-editor
+      .endpoint=${url} .heading=${node.title}
+      .swatches=${Object.entries(this.project?.node_previews[this.selectedPipeline]??{}).flatMap(([id,c])=>
+        c.kind==='color'?[{hex:c.hex,label:pipe.nodes[id]?.title??id}]:[])}
+      @dirty=${(e:CustomEvent)=>{
+        if(!(e.currentTarget as HTMLElement).isConnected)return;
+        if(this.dirty!==e.detail.dirty){
+          this.dirty=e.detail.dirty;
+          if(this.dirty){this.runMessage='';this.confirmation=null;}
+          this.requestUpdate();
+        }
+        this.saving=e.detail.saving;
+      }}
+      @reset-draft=${()=>this.resetDraft()}
+      @saved=${()=>{
+        this.resetDraft();
+        this.runMessage='Saved and committed';
+        this.confirmation=null;
+        void this.loadAll();
+      }}
+    ></source-editor>`);
+    return node.execution_class==='loader' ? editor : html`<details class="params" ><summary>Parameters</summary>${editor}</details>`;
+  }
+
+  private async expandVersion(node:ResolvedNode, {run,record}:Version) {
+    if(this.versionId===run.run_id){this.versionId='';return;}
+    this.versionId=run.run_id;
+    this.versionContent=undefined;
+    this.versionError='';
+    await this.updateComplete;
+    const reveal=()=>this.querySelector('.version.open')?.scrollIntoView({block:'nearest'});
+    if(record.preview_png_sha256){reveal();return;}
+    try{
+      const response=await fetch('/api/v1/runs/'+encodeURIComponent(run.run_id));
+      if(!response.ok)throw Error('Archived version unavailable');
+      const data=await response.json();
+      let content=data.node_previews?.[node.id];
+      if(!content){
+        const output=Object.values(record.outputs).find(out=>out.kind==='struct');
+        if(output?.json_sha256){
+          const raw=await fetch('/api/v1/blobs/'+output.json_sha256+'/text');
+          if(raw.ok) content={kind:'yaml',text:JSON.stringify(JSON.parse((await raw.json()).text),null,2)};
+        }
+      }
+      if(this.versionId===run.run_id && this.selectedNodeId===node.id){
+        if(content)this.versionContent=content;
+        else this.versionError='This version has no preview.';
+        await this.updateComplete;
+        reveal();
+      }
+    } catch(e){if(this.versionId===run.run_id)this.versionError=String(e);}
+  }
+
+  private renderVersionDetail(node:ResolvedNode,record:NodeRunRecord,current:string|null){
+    if(record.preview_png_sha256){
+      const prior='/api/v1/blobs/'+record.preview_png_sha256+'/png';
+      return html`<div class="past-images">
+        <figure><img class="bg-${this.previewBg}" src=${prior} alt="Earlier version" /><figcaption>Earlier</figcaption></figure>
+        ${current?html`<figure><img class="bg-${this.previewBg}" src=${current} alt="Current version" /><figcaption>${this.stale.has(node.id)?"Last rendered":"Current"}</figcaption></figure>`:nothing}
+      </div>`;
+    }
+    const previous=this.versionContent;
+    const now=this.content(node);
+    if(!previous)return html`<p>${this.versionError||'Loading...'}</p>`;
+    if(previous.kind==='color')return html`<div class="color-history">
+      <div style="background:${previous.hex}"><span>${previous.hex}</span></div>
+      ${now?.kind==='color'?html`<div style="background:${now.hex}"><span>${now.hex}</span></div>`:nothing}
+    </div>`;
+    return html`<pre class="code-block past-text">${previous.text}</pre>
+      ${now && now.kind!=='color' && now.text!==previous.text?html`<details>
+        <summary>Changes to current</summary>
+        <pre class="edit-diff">${diffLines(previous.text,now.text).map(p=>html`<span class=${p.added?'add':p.removed?'del':''}>${p.value}</span>`)}</pre>
+      </details>`:nothing}`;
+  }
+
+  private renderVersions(node:ResolvedNode,rec:NodeRunRecord|undefined,url:string|null,run:RunRecord|null){
+    const versions=priorVersions(this.runs,this.selectedPipeline,node.id,this.previews[node.id]??rec,this.snapshot?run?.started_at:undefined);
+    if(!versions.length)return nothing;
+    return html`<section class="section versions"><h3>Previous versions</h3>
+      ${versions.map((v)=>{
+        const open=this.versionId===v.run.run_id;
+        const when=new Date(v.run.started_at);
+        const thumb=v.record.preview_png_sha256;
+        return html`<div class="version ${open?'open':''}">
+          <button aria-expanded=${open} @click=${()=>this.expandVersion(node,v)}>
+            ${thumb?html`<img src="/api/v1/blobs/${thumb}/png" loading="lazy" alt=""/>`:html`<span class="timeline-dot"></span>`}
+            <time title=${when.toLocaleString()}>${when.toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'})}</time>
+            <span class="spacer"></span>
+            <span class="run-meta">${when.toLocaleTimeString()}</span>
+            <svg width="15" height="15" stroke="currentColor" fill="none" viewBox="0 0 16 16"><path d="m5 3 5 5-5 5"/></svg>
+          </button>
+          ${open?this.renderVersionDetail(node,v.record,url):nothing}
+        </div>`;
+      })}
+    </section>`;
   }
 
   private renderInspector(pipe: ResolvedPipeline | null, run: RunRecord | null) {
@@ -596,25 +711,19 @@ export class ArtflowApp extends LitElement {
     if (!node) return nothing;
     const rec = run?.nodes[node.id];
     const previewUrl = this.nodePreviewUrl(node, rec);
-    const imgStyle =
-      this.previewScale === 'fit'
-        ? 'max-width:100%; max-height:310px; object-fit:contain;'
-        : `width:auto; height:auto; transform:scale(${parseInt(this.previewScale, 10)}); image-rendering:pixelated; transform-origin:center;`;
-
+    const stale=this.stale.has(node.id) && this.previews[node.id];
+    const imgStyle = this.previewScale==='fit'
+      ? 'max-width:100%; max-height:min(340px,36dvh); object-fit:contain;'
+      : `zoom:${parseInt(this.previewScale,10)}; image-rendering:pixelated;`;
     return html`
       <div class="section">
-        <div class="run-item-row" style="margin-bottom:4px;">
-          <h3 style="margin:0;">${node.title}</h3>
-          ${rec
-            ? html`<span class="status-chip ${rec.status}">${rec.status.replace('_', ' ')}</span>`
-            : nothing}
-        </div>
-        ${this.editActions(node,pipe)}
-        ${this.renderContent(node)}
-        ${this.stale.has(node.id) && !this.content(node) && !this.nodePreviewUrl(node,rec) ? html`<p>Inputs changed. Run to refresh this output.</p>` : nothing}
-        ${this.renderRun(node)}
+        ${node.execution_class!=='provider'?this.renderSource(node,pipe):nothing}
         ${previewUrl
           ? html`
+              <div title=${stale?"Last rendered image. Inputs have changed.":nothing}
+                class="preview-box bg-${this.previewBg} ${stale?'stale':''}">
+                <img src="${previewUrl}" style="${imgStyle}" alt="${node.title}" />
+              </div>
               <div class="preview-controls">
                 ${(['fit', '1x', '2x', '4x', '8x'] as const).map(
                   (s) => html`
@@ -626,22 +735,15 @@ export class ArtflowApp extends LitElement {
                     </button>
                   `
                 )}
-                ${(['checker', 'dark', 'light', 'game'] as const).map(
-                  (bg) => html`
-                    <button
-                      class=${this.previewBg === bg ? 'active' : ''}
-                      @click=${() => (this.previewBg = bg)}
-                    >
-                      ${bg}
-                    </button>
-                  `
-                )}
+                <span class="spacer"></span>
+                ${(['checker','dark','light','game'] as const).map(bg=>html`
+                  <button title=${bg+' background'} aria-label=${bg+' background'}
+                    class="bg-choice bg-${bg} ${this.previewBg===bg?'active':''}"
+                    @click=${()=>this.previewBg=bg}></button>`)}
               </div>
-              <div class="preview-box bg-${this.previewBg}">
-                <img src="${previewUrl}" style="${imgStyle}" alt="${node.title}" />
-              </div>
-            `
-          : nothing}
+            ` : nothing}
+        ${node.execution_class==='provider'?this.renderSource(node,pipe):nothing}
+        ${this.renderRun(node)}
       </div>
 
       ${rec?.diagnostics.length
@@ -651,8 +753,7 @@ export class ArtflowApp extends LitElement {
               ${rec.diagnostics.map(
                 (d) => html`
                   <div style="margin-bottom:6px;">
-                    <span class="status-chip blocked">${d.code}</span>
-                    <span> ${d.message}</span>
+                    <span>${d.code==="PAID_UNPINNED"?"No pinned result for these inputs.":d.message}</span>
                   </div>
                 `
               )}
@@ -669,79 +770,47 @@ export class ArtflowApp extends LitElement {
           `
         : nothing}
 
-      <div class="section">
-        <h3>Compare runs</h3>
-        <select
-          style="width:100%; margin-bottom:8px;"
-          .value=${this.compareRunId}
-          @change=${(e: Event) => this.runComparison((e.target as HTMLSelectElement).value)}
-        >
-          <option value="">Select prior run...</option>
-          ${this.runs
-            .filter((r) => r.run_id !== run?.run_id && r.pipeline_id === this.selectedPipeline)
-            .map(
-              (r) => html`
-                <option value="${r.run_id}">
-                  ${new Date(r.started_at).toLocaleString()} / ${r.target}
-                </option>
-              `
-            )}
-        </select>
-        ${this.diffSheetSha
-          ? html`
-              <div class="preview-box bg-dark">
-                <img
-                  src="/api/v1/blobs/${this.diffSheetSha}/png"
-                  style="max-width:100%; object-fit:contain;"
-                  alt="Run comparison diff"
-                />
-              </div>
-              ${this.diffMetrics
-                ? html`<div class="mono" style="margin-top:6px; font-size:11px;">
-                    ${JSON.stringify(this.diffMetrics)}
-                  </div>`
-                : nothing}
-            `
-          : nothing}
-      </div>
-
+      ${this.renderVersions(node,rec,previewUrl,run)}
       <details class="section">
         <summary>Metadata</summary>
+        ${rec?html`<span class="status-chip ${rec.status}">${rec.status.replace("_"," ")}</span>`:nothing}
         <p>${node.uses} ${rec ? `· ${rec.elapsed_ms} ms` : ''}</p>
         <pre class="code-block">${JSON.stringify({parameters:node.params,metrics:rec?.metrics,changes:rec?.change_reasons},null,2)}</pre>
       </details>
     `;
   }
 
+  @state() private historyView:'runs'|'paid'='runs';
+
   private renderHistory() {
     const pins = this.project?.lockfiles[this.selectedPipeline]?.pins ?? {};
     const pinnedAttemptIds = new Set(Object.values(pins).map((p) => p.attempt_id));
 
     return html`
-      <div class="section">
-        <h3>Runs (${this.runs.length})</h3>
+      <div class="history-tabs">
+        <button class=${this.historyView==='runs'?'active':''} @click=${()=>this.historyView='runs'}>Runs</button>
+        <button class=${this.historyView==='paid'?'active':''} @click=${()=>this.historyView='paid'}>Paid attempts</button>
+      </div>
+      ${this.historyView==='runs'?html`<div>
         ${this.runs.length === 0
           ? html`<div style="color:var(--muted);">No runs recorded yet. Run <code>artflow build</code>.</div>`
           : this.runs.map(
               (r) => html`
-                <div
+                <button
                   class="run-item ${this.activeRunId === r.run_id ? 'active' : ''}"
                   @click=${() => this.selectRun(r)}
                 >
                   <div class="run-item-row">
-                    <strong>${r.target}</strong>
+                    <strong>${r.graph.nodes[r.graph.targets[r.target]?.node ?? r.target.replace(/^node:/,'')]?.title ?? r.target}</strong>
                     <span class="status-chip ${r.status}">${r.status}</span>
                   </div>
                   <div class="run-meta">
                     ${new Date(r.started_at).toLocaleString()}
                   </div>
-                </div>
+                </button>
               `
             )}
-      </div>
-
-      <div class="section">
-        <h3>Paid Attempt History (${this.attempts.length})</h3>
+      </div>`:html`<div>
         ${this.attempts.length === 0
           ? html`<div style="color:var(--muted);">No paid dispatches archived.</div>`
           : this.attempts.map(
@@ -767,7 +836,7 @@ export class ArtflowApp extends LitElement {
                           <img
                             class="node-thumb"
                             src="/api/v1/blobs/${a.output_png_sha256}/png"
-                            alt="${a.attempt_id}"
+                            alt="${a.target}"
                           />
                         </div>
                       `
@@ -778,7 +847,7 @@ export class ArtflowApp extends LitElement {
                 </div>
               `
             )}
-      </div>
+      </div>`}
     `;
   }
 
@@ -788,18 +857,23 @@ export class ArtflowApp extends LitElement {
     const run = this.activeRun();
     const historical = this.isHistoricalRun();
     const layout = this.layout;
-
+    const selected=this.selectedNodeId && pipe?.nodes[this.selectedNodeId];
+    const studio=selected && !historical && this.content(selected)?.kind==='color';
     return html`
       <div class="app">
         <header class="topbar">
-          <span class="brand">ARTFLOW</span>
+          <span class="brand"><svg width="26" height="26" viewBox="0 0 26 26" fill="none" aria-hidden="true">
+            <path d="M3 17 11 4Q13 1 15 4L23 17Q24 19 21 19H16L13 14 10 19H5Q2 19 3 17" fill="currentColor"/>
+            <path d="m13 17 3.5 5h-7z" fill="#8ca7ff"/>
+          </svg>Artflow</span>
 
 
           ${this.project
             ? html`
-                <select
+                <select aria-label="Pipeline"
                   .value=${this.selectedPipeline}
                   @change=${(e: Event) => {
+                    if(!this.canLeave()){(e.target as HTMLSelectElement).value=this.selectedPipeline;return;}
                     this.selectedPipeline = (e.target as HTMLSelectElement).value;
                     const match = this.runs.find((r) => r.pipeline_id === this.selectedPipeline);
                     this.activeRunId = match?.run_id ?? null;
@@ -842,6 +916,7 @@ export class ArtflowApp extends LitElement {
                 class="eye-toggle ${this.showHidden ? 'active' : ''}"
                 title="${this.showHidden ? 'Hide hidden nodes' : 'Show hidden nodes'}"
                 @click=${() => {
+                  if(this.showHidden && this.selectedNodeId && pipe?.nodes[this.selectedNodeId]?.hidden && !this.canLeave())return;
                   this.showHidden = !this.showHidden;
                   if (!this.showHidden && this.selectedNodeId && pipe?.nodes[this.selectedNodeId]?.hidden) {
                     this.selectedNodeId = null;
@@ -858,10 +933,10 @@ export class ArtflowApp extends LitElement {
           })()}
 
           ${!this.sseConnected ? html`<span>Reconnecting...</span>` : nothing}
-          <button @click=${()=>this.sidebarTab=this.sidebarTab==='history'?'inspector':'history'}>History</button>
+          <button @click=${()=>{if(this.canLeave()){this.selectedNodeId=null;this.sidebarTab=this.sidebarTab==='history'?'inspector':'history';}}}><svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7"><path d="M3 11a9 9 0 1 1 2 7M3 4v7h6m3-5v6l4 2"/></svg>History</button>
         </header>
 
-        <div class="workspace ${this.selectedNodeId || this.sidebarTab === 'history' ? 'has-panel' : ''}">
+        <div class="workspace ${studio?'with-studio':''} ${this.selectedNodeId || this.sidebarTab === 'history' ? 'has-panel' : ''}">
           <div
             class="canvas-wrap ${this.dragging ? 'dragging' : ''}"
             @mousedown=${this.onCanvasMouseDown}
@@ -880,11 +955,11 @@ export class ArtflowApp extends LitElement {
                       (g) => html`
                         <div
                           class="group-frame"
-                          style="left:${g.x}px; top:${g.y}px; width:${g.w}px; height:${g.h}px; border-color:${hexToRgba(g.color, 0.45)}; background:${hexToRgba(g.color, 0.06)};"
+                          style="left:${g.x}px; top:${g.y}px; width:${g.w}px; height:${g.h}px; border-color:${hexToRgba(g.color, 0.29)}; background:${hexToRgba(g.color, 0.04)};"
                         >
                           <div
                             class="group-label"
-                            style="background:${hexToRgba(g.color, 0.14)}; color:${g.color};"
+                            style="color:${g.color};"
                           >
                             ${g.title}
                           </div>
@@ -902,18 +977,17 @@ export class ArtflowApp extends LitElement {
                 : html`<div style="padding:32px; color:var(--muted);">Loading pipeline...</div>`}
 
             <div class="canvas-hud">
-              <button @click=${this.fitGraph}>Fit</button>
-              <button @click=${() => this.zoomCenter(1 / this.zoom)}>100%</button>
-              <button @click=${() => this.zoomCenter(1.18)}>+</button>
-              <button @click=${() => this.zoomCenter(1 / 1.18)}>-</button>
-              <span class="pill">${Math.round(this.zoom * 100)}%</span>
+              <button @click=${this.fitGraph} title="Fit graph"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M1 6V1h5m4 0h5v5m0 4v5h-5m-4 0H1v-5"/></svg>Fit</button>
+              <button class="step" aria-label="Zoom out" @click=${()=>this.zoomCenter(1/1.18)}>&minus;</button>
+              <button title="Actual size" @click=${()=>this.zoomCenter(1/this.zoom)}>${Math.round(this.zoom*100)}%</button>
+              <button class="step" aria-label="Zoom in" @click=${()=>this.zoomCenter(1.18)}>+</button>
             </div>
           </div>
 
           <aside class="sidebar">
             <div class="panel-top">
-              <strong>${this.sidebarTab==='history'?'History':'Inspector'}</strong>
-              <button aria-label="Close panel" @click=${()=>{this.selectedNodeId=null; this.sidebarTab='inspector';}}>&times;</button>
+              <strong>${this.sidebarTab==='history'?'History':selected && selected.title}</strong>
+              <button aria-label="Close panel" @click=${()=>this.selectNode(null)}>&times;</button>
             </div>
             <div class="panel-body">
               ${this.sidebarTab === 'inspector'
@@ -921,19 +995,6 @@ export class ArtflowApp extends LitElement {
                 : this.renderHistory()}
             </div>
           </aside>
-          ${this.editing ? html`<source-editor
-            .endpoint=${`/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(this.editing.id)}/source`}
-            .heading=${this.editing.title}
-            .swatches=${Object.entries(this.project?.node_previews[this.selectedPipeline]??{}).flatMap(([id,c])=>
-              c.kind==='color'?[{hex:c.hex,label:pipe?.nodes[id]?.title??id}]:[])}
-            @dismiss=${()=>this.editing=null}
-            @saved=${(e:CustomEvent)=>{
-              this.editing=null;
-              this.runMessage='Committed '+e.detail;
-              this.confirmation=null;
-              void this.loadAll();
-            }}
-          ></source-editor>` : nothing}
         </div>
       </div>
     `;
