@@ -32,7 +32,15 @@ export interface DisplayEdge {
   viaHidden: string[];
 }
 
-export interface RoutedEdge extends DisplayEdge {
+export interface DisplayWire extends DisplayEdge {
+  members: ResolvedEdge[];
+  fromGroup?: string;
+  toGroup?: string;
+}
+
+export interface RoutedEdge extends DisplayWire {
+  fromPort?: ElkPoint;
+  toPort?: ElkPoint;
   pathD: string;
 }
 
@@ -134,6 +142,55 @@ export function resolveVisibleGraph(
   return { visibleIds, displayEdges };
 }
 
+/**
+ * First reduce complete columns (a group feeding a socket), then complete
+ * rows. A group-to-group wire can only result from a full Cartesian product.
+ * A single unconnected member prevents the corresponding reduction.
+ */
+export function bundleGroupEdges(
+  edges: DisplayEdge[],
+  nodeGroup: Map<string,string>,
+  groups: Record<string,ResolvedNode[]>,
+): DisplayWire[] {
+  function reduce(wires:DisplayWire[], source:boolean) {
+    const buckets = new Map<string,DisplayWire[]>();
+    const result:DisplayWire[]=[];
+    for(const wire of wires){
+      const e=wire.edge;
+      const group=nodeGroup.get(source?e.from_node:e.to_node);
+      const other=nodeGroup.get(source?e.to_node:e.from_node);
+      if(!group || group===other || groups[group].length<2){
+        result.push(wire);
+        continue;
+      }
+      // Preserve distinct external sockets, typed wires and dotted paths.
+      const endpoint=source ? [e.to_node,e.to_socket]
+        : wire.fromGroup ? [wire.fromGroup] : [e.from_node,e.from_socket];
+      const key=JSON.stringify([group,endpoint,e.value_type,wire.composed]);
+      const bucket=buckets.get(key) ?? [];
+      bucket.push(wire);
+      buckets.set(key,bucket);
+    }
+    for(const bucket of buckets.values()){
+      const first=bucket[0];
+      const covered=new Set(bucket.map(w=>source ? w.edge.from_node : w.edge.to_node));
+      const group=nodeGroup.get(source?first.edge.from_node:first.edge.to_node)!;
+      if(covered.size!==groups[group].length){
+        result.push(...bucket);
+        continue;
+      }
+      result.push({
+        ...first,
+        ...(source?{fromGroup:group}:{toGroup:group}),
+        members:bucket.flatMap(w=>w.members),
+        viaHidden:[...new Set(bucket.flatMap(w=>w.viaHidden))],
+      });
+    }
+    return result;
+  }
+  return reduce(reduce(edges.map(e=>({...e,members:[e.edge]})),true),false);
+}
+
 /** Converts ELK routed points into a smooth rounded-corner SVG path. */
 function roundedPolylinePath(points: ElkPoint[], radius = 14): string {
   if (points.length === 0) return '';
@@ -227,6 +284,14 @@ export async function runElkLayout(
     }
   }
 
+  const wires=bundleGroupEdges(displayEdges,nodeGroup,grouped);
+  // Give ELK the actual reference order for groups feeding an ordered list.
+  for (const [id,children] of Object.entries(grouped)) {
+    const list=wires.find(w=>w.fromGroup===id && w.members.every(m=>m.list_index!=null));
+    if(!list)continue;
+    const order=new Map(list.members.map(m=>[m.from_node,m.list_index!]));
+    children.sort((a,b)=>order.get(a.id)!-order.get(b.id)!);
+  }
   const orderedGroupIds = Object.keys(grouped).sort((a, b) => {
     const oa = groupDefs[a]?.order ?? 999;
     const ob = groupDefs[b]?.order ?? 999;
@@ -264,7 +329,14 @@ export async function runElkLayout(
     });
     return name;
   };
-  displayEdges.forEach(({edge:e}, i) => {
+  const framePorts=new Map<string,Set<string>>();
+  function groupPort(g:ElkNode,side:string){
+    const ports=framePorts.get(g.id) ?? new Set<string>();
+    ports.add(side);
+    framePorts.set(g.id,ports);
+    return g.id+':'+side;
+  }
+  wires.forEach(({edge:e,fromGroup,toGroup}, i) => {
     const src = parts.get(nodeGroup.get(e.from_node) ?? '');
     const dst = parts.get(nodeGroup.get(e.to_node) ?? '');
     let a = e.from_node + ':out:' + e.from_socket;
@@ -274,12 +346,14 @@ export async function runElkLayout(
       src.edges!.push(wire(key, a, b));
       return;
     }
-    if (src) {
+    if(src && fromGroup) a=groupPort(src,'EAST');
+    else if (src) {
       const out = boundary(src, 'out:' + key, 'EAST');
       src.edges!.push(wire(key, a, out+':end'));
       a = out;
     }
-    if (dst) {
+    if(dst && toGroup) b=groupPort(dst,'WEST');
+    else if (dst) {
       const input = boundary(dst, 'in:' + key, 'WEST');
       dst.edges!.push(wire(key, input+':end', b));
       b = input;
@@ -287,15 +361,23 @@ export async function runElkLayout(
     rootEdges.push(wire(key, a, b));
   });
 
-  const frames = await Promise.all([...parts.values()].map(g => elk.layout(g)));
+  const frames = await Promise.all([...parts.values()].map(g => {
+    if (!g.edges?.length) {
+      g.layoutOptions = {...g.layoutOptions, 'elk.algorithm':'box','elk.aspectRatio':'1.0'};
+    }
+    return elk.layout(g);
+  }));
   const root: ElkNode = await elk.layout({
     id:'root', edges:rootEdges,
     children:[...ungrouped.map(leaf), ...frames.map(g => ({
-      id:g.id, width:g.width, height:g.height, ports:g.children!.filter(n=>!sizes[n.id]).map(n=>{
+      id:g.id, width:g.width, height:g.height, ports:[...g.children!.filter(n=>!sizes[n.id]).map(n=>{
         const west = n.id.startsWith('in:');
         return {id:n.id, x:west?0:g.width!, y:n.y!,width:0,height:0,
           layoutOptions:{'elk.port.side':west?'WEST':'EAST'}};
-      }),
+      }), ...Array.from(framePorts.get(g.id)??[],side=>({
+        id:g.id+':'+side,x:side==='WEST'?0:g.width!,y:g.height!/2,width:0,height:0,
+        layoutOptions:{'elk.port.side':side},
+      }))],
       layoutOptions:{'elk.portConstraints':'FIXED_POS'},
     }))],
     layoutOptions:{...options, 'elk.padding':'[top=12,left=12,bottom=12,right=12]',
@@ -324,7 +406,7 @@ export async function runElkLayout(
     }
   }
   collect(root,0,0);
-  const edges = displayEdges.map((de,i)=>{
+  const edges = wires.map((de,i)=>{
     const from = nodeGroup.get(de.edge.from_node), to = nodeGroup.get(de.edge.to_node);
     const points: ElkPoint[] = [];
     for (const key of new Set(['group:'+from,'root','group:'+to])) {
@@ -333,7 +415,10 @@ export async function runElkLayout(
         if (!prev || Math.hypot(prev.x-p.x,prev.y-p.y)>0.01) points.push(p);
       }
     }
-    return {...de,pathD:roundedPolylinePath(points,8)};
+    return {...de,pathD:roundedPolylinePath(points,8),
+      fromPort:de.fromGroup ? points[0] : undefined,
+      toPort:de.toGroup ? points.at(-1) : undefined,
+    };
   });
   return {nodes,groups,edges,visibleNodeIds:visibleIds,width:root.width!,height:root.height!};
 }

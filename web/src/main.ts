@@ -400,32 +400,23 @@ export class ArtflowApp extends LitElement {
   private renderWires(layout: ElkLayoutResult, run: RunRecord | null) {
     return html`
       <svg class="wires-svg" width="${layout.width}" height="${layout.height}">
-        ${layout.edges.map(({ edge, pathD, composed, viaHidden }) => {
+        ${layout.edges.map(({ edge, members, fromPort, toPort, pathD, composed, viaHidden }) => {
           if (!pathD) return nothing;
-          // Color edges yellow when the upstream producer (or any hidden node along the composed path) changed!
-          const changed = (id:string) => run?.nodes[id]?.change_reasons.some(reason =>
-            reason.startsWith('changed') || reason.startsWith('upstream changed'));
-          const fromRec = run?.nodes[edge.from_node];
-          const hiddenChanged = viaHidden.some(changed);
-          const hiddenFailed = viaHidden.some((h) => run?.nodes[h]?.status === 'failed');
-          const edgeChanged = this.stale.has(edge.from_node) || viaHidden.some(id=>this.stale.has(id)) || changed(edge.from_node) || hiddenChanged;
-          const color = hiddenFailed || fromRec?.status === 'failed'
-            ? '#ef4444'
-            : edgeChanged
-              ? '#facc15'
-              : socketColor(edge.value_type);
-
-          const isRelated =
-            !this.selectedNodeId ||
-            edge.from_node === this.selectedNodeId ||
-            edge.to_node === this.selectedNodeId;
+          const sources=[...viaHidden,...members.map(e=>e.from_node)];
+          const edgeChanged=sources.some(id=>this.stale.has(id) || run?.nodes[id]?.change_reasons.some(reason =>
+            reason.startsWith('changed') || reason.startsWith('upstream changed')));
+          const failed=sources.some(id=>run?.nodes[id]?.status==='failed');
+          const color=failed ? '#ef4444' : edgeChanged ? '#facc15' : socketColor(edge.value_type);
+          const isRelated=!this.selectedNodeId || members.some(e=>
+            e.from_node===this.selectedNodeId || e.to_node===this.selectedNodeId);
           const strokeWidth =
             this.selectedNodeId && isRelated ? 3.6 : composed ? 3 : 2;
           const strokeOpacity = isRelated ? (edgeChanged ? 0.95 : 0.65) : 0.14;
           const dash = composed ? '1 7' : 'none';
           return svg`<path d="${pathD}" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-opacity="${strokeOpacity}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round">${
             composed ? svg`<title>Composed via hidden: ${viaHidden.join(' -> ')}</title>` : nothing
-          }</path>`;
+          }</path>
+          ${[fromPort,toPort].map(p=>p?svg`<circle cx=${p.x} cy=${p.y} r="6" fill=${color} stroke="#121722" stroke-width="2"/>`:nothing)}`;
         })}
       </svg>
     `;

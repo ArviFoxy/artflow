@@ -109,3 +109,50 @@ test('A paid click uses the frozen receipt once and scopes activity to its own n
   }
   assert.equal(calls.filter(c=>c.prep_id).length,1);
 });
+
+function groupedFixture(pairs) {
+  const topo_order=['a','b','c','d','outside'];
+  const nodes=Object.fromEntries(topo_order.map(id=>[id,{
+    id,group:['a','b'].includes(id)?'left':id==='outside'?null:'right',
+    inputs:[{name:'input'},{name:'mask'}],outputs:[{name:'result'}],
+  }]));
+  const graph={topo_order,nodes,groups:{left:{title:'Left'},right:{title:'Right'}},
+    edges:pairs.map(pair=>edge(...pair))};
+  const dimensions=Object.fromEntries(topo_order.map(id=>[id,{w:160,h:120,thumbH:0}]));
+  return runElkLayout(graph,dimensions,false);
+}
+
+test('A complete group connection routes once from frame to frame',async()=>{
+  const result=await groupedFixture([['a','c'],['a','d'],['b','c'],['b','d']]);
+  assert.equal(result.edges.length,1);
+  const wire=result.edges[0];
+  assert.equal(wire.members.length,4);
+  const [left,right]=['left','right'].map(id=>result.groups.find(g=>g.id===id));
+  assert.equal(wire.fromGroup,'left');
+  assert.equal(wire.toGroup,'right');
+  assert.deepEqual(wire.fromPort,{x:left.x+left.w,y:left.y+left.h/2});
+  assert.deepEqual(wire.toPort,{x:right.x,y:right.y+right.h/2});
+  assert.ok(wire.fromPort.x<wire.toPort.x);
+});
+
+test('Incomplete groups keep specific endpoints and never imply missing connections',async()=>{
+  const {edges}=await groupedFixture([['a','c'],['b','c'],['a','d']]);
+  assert.equal(edges.length,2);
+  const merged=edges.find(w=>w.fromGroup);
+  assert.equal(merged.edge.to_node,'c');
+  assert.equal(merged.toGroup,undefined);
+  assert.equal(merged.members.length,2);
+  const single=edges.find(w=>!w.fromGroup);
+  assert.equal(single.edge.from_node,'a');
+  assert.equal(single.edge.to_node,'d');
+  assert.equal(single.toGroup,undefined);
+});
+
+test('Complete fan-out collapses, separate sockets and internal edges stay independent',async()=>{
+  const {edges}=await groupedFixture([['outside','c'],['outside','d'],['a','outside'],['b','outside','mask'],['a','b']]);
+  assert.equal(edges.length,4);
+  const fanout=edges.find(w=>w.toGroup==='right');
+  assert.equal(fanout.members.length,2);
+  assert.equal(fanout.edge.from_node,'outside');
+  assert.ok(edges.every(w=>!w.fromGroup));
+});
