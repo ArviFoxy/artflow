@@ -1,4 +1,4 @@
-import { LitElement, html, nothing } from 'lit';
+import { LitElement, html, nothing, svg } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import './styles.css';
 import type {
@@ -12,8 +12,8 @@ import type {
   StoreEvent,
 } from './types';
 
-const COL_WIDTH = 316;
-const ROW_HEIGHT = 248;
+const COL_WIDTH = 324;
+const ROW_HEIGHT = 272;
 const CARD_WIDTH = 248;
 const PAD_X = 48;
 const PAD_Y = 48;
@@ -278,7 +278,14 @@ export class ArtflowApp extends LitElement {
           const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
           const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
           const color = socketColor(edge.value_type);
-          return html`<path d="${d}" fill="none" stroke="${color}" stroke-width="2" stroke-opacity="0.72" />`;
+          const isRelated =
+            !this.selectedNodeId ||
+            edge.from_node === this.selectedNodeId ||
+            edge.to_node === this.selectedNodeId;
+          const strokeWidth =
+            this.selectedNodeId && isRelated ? 3 : 2;
+          const strokeOpacity = isRelated ? 0.85 : 0.2;
+          return svg`<path d="${d}" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-opacity="${strokeOpacity}" />`;
         })}
       </svg>
     `;
