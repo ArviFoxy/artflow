@@ -50,6 +50,8 @@ option {background:var(--panel)}
 .wires-svg {overflow:visible;pointer-events:none;z-index:1}
 .group-frame {position:absolute;border-radius:22px;border:1px solid;pointer-events:none}
 .group-label {position:absolute;top:8px;left:18px;font-weight:650;font-size:17px;letter-spacing:.06em;text-transform:uppercase}
+graph-node,node-sockets,node-value,node-image {display:contents}
+.empty-text {font-size:13px;color:var(--muted);font-style:italic;margin:4px 10px 8px}
 .node-card {position:absolute;z-index:2;cursor:pointer;border-radius:13px;border:1px solid #39404d;
   background:#1d222b;box-shadow:0 4px 10px #0002;transition:border-color .12s}
 .node-card:hover {border-color:#788293}

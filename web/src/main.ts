@@ -1,3 +1,5 @@
+import {repeat} from 'lit/directives/repeat.js';
+import {nodeSize, socketColor} from './graph-node';
 import {GraphViewport} from './viewport';
 import {submitRun, sameNode, type RunTarget, type SendRun} from './execution';
 import {keyed} from 'lit/directives/keyed.js';
@@ -10,7 +12,6 @@ import {
   runElkLayout,
   type ElkLayoutResult,
   type NodeSize,
-  type PositionedNode,
 } from './layout';
 import type {
   AttemptRecord,
@@ -22,20 +23,6 @@ import type {
   RunRecord,
   StoreEvent,
 } from './types';
-
-const BASE_CARD_W = 220;
-const WIDE_CARD_W = 390;
-
-function socketColor(vt: unknown): string {
-  if (vt === 'image') return '#38bdf8';
-  if (vt === 'text') return '#fbbf24';
-  if (vt === 'scalar') return '#f472b6';
-  if (typeof vt === 'object' && vt !== null) {
-    if ('list' in vt) return '#34d399';
-    if ('struct' in vt) return '#a78bfa';
-  }
-  return '#94a3b8';
-}
 
 function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace('#', '');
@@ -162,7 +149,8 @@ export class ArtflowApp extends LitElement {
     const run = this.activeRun();
     const sizes: Record<string, NodeSize> = {};
     for (const id of pipe.topo_order) {
-      sizes[id] = this.estimateNodeSize(pipe.nodes[id], run);
+      const node = pipe.nodes[id];
+      sizes[id] = nodeSize(node, this.content(node), !!this.nodePreviewUrl(node, run?.nodes[id]));
     }
     const ver = ++this.layoutVersion;
     try {
@@ -272,52 +260,6 @@ export class ArtflowApp extends LitElement {
     return this.project?.node_previews?.[this.selectedPipeline]?.[node.id];
   }
 
-  private renderContent(node: ResolvedNode) {
-    const preview = this.content(node);
-    if (!preview) return nothing;
-    if (preview.kind === 'color') {
-      return html`<div class="swatch-bar" style="background:${preview.hex}"><span>${preview.hex}</span></div>`;
-    }
-    return html`<pre class="node-content ${preview.kind}" tabindex="0"
-      @wheel=${(event: WheelEvent) => {
-        const el = event.currentTarget as HTMLElement;
-        if (el.scrollHeight > el.clientHeight && !event.ctrlKey) event.stopPropagation();
-      }}>${preview.text}</pre>`;
-  }
-
-  private estimateNodeSize(node: ResolvedNode, run: RunRecord | null): NodeSize {
-    const rec = run?.nodes[node.id];
-    const hasImg = this.nodePreviewUrl(node, rec) !== null;
-    const content = this.content(node);
-    const isWide =
-      node.uses === 'image.grid@1' ||
-      node.uses === 'image.scale_sheet@1' ||
-      node.uses === 'image.diff@1';
-    const isRef = node.uses === 'core.load_png@1';
-    const w = isWide ? WIDE_CARD_W : isRef ? 172 : content?.kind === 'text' || content?.kind === 'error' ? 300 : BASE_CARD_W;
-    const sockRows = Math.max(node.inputs.length, node.outputs.length, 1);
-    const headerAndSocks = 28 + 10 + sockRows * 19;
-    let thumbH = 0;
-    if (hasImg) {
-      if (isWide) {
-        thumbH = 248;
-      } else if (isRef) {
-        thumbH = 106;
-      } else if (node.uses === 'image.resize@1') {
-        thumbH = 104;
-      } else {
-        thumbH = 150;
-      }
-    }
-    let extra = 0;
-    if (hasImg) extra += thumbH + 8;
-    if (content?.kind === 'color') extra += 30;
-    if (content?.kind === 'text' || content?.kind === 'error') extra += 168;
-    if (content?.kind === 'yaml') extra += content.text.split('\n').length * 19 + 16;
-    if (node.execution_class === 'provider') extra += 36;
-    return { w, h: headerAndSocks + extra, thumbH };
-  }
-
   private renderWires(layout: ElkLayoutResult, run: RunRecord | null) {
     return html`
       <svg class="wires-svg" width="${layout.width}" height="${layout.height}">
@@ -343,73 +285,27 @@ export class ArtflowApp extends LitElement {
     `;
   }
 
-  private renderNodeCard(node: ResolvedNode, rect: PositionedNode | undefined, run: RunRecord | null) {
-    if (!rect) return nothing;
-    const rec = run?.nodes[node.id];
-    const isRunning = Array.from(this.runningNodes.values()).includes(node.id);
-    const status = isRunning && !this.snapshot ? 'running' : rec?.status ?? 'idle';
-    const selected = this.selectedNodeId === node.id;
-    const isChangedRoot =
-      rec?.status === 'succeeded' &&
-      node.execution_class === 'loader' &&
-      (rec.change_reasons ?? []).some((r) => r.startsWith('changed'));
-    const catClass = `cat-${node.category.toLowerCase()}`;
-    const previewUrl = this.nodePreviewUrl(node, rec);
-    const stale=this.stale.has(node.id) && this.previews[node.id];
+  private renderCards(pipe: ResolvedPipeline, layout: ElkLayoutResult, run: RunRecord | null) {
+    const running = new Set(this.snapshot ? [] : this.runningNodes.values());
+    return repeat(layout.visibleNodeIds, id => id, id => {
+      const node = pipe.nodes[id];
+      if (!node) return nothing;
+      const record = run?.nodes[id];
+      return html`<graph-node
+        .node=${node}
+        .rect=${layout.nodes[id]}
+        .contentPreview=${this.content(node)}
+        .imageUrl=${this.nodePreviewUrl(node, record)}
+        .status=${running.has(id) ? 'running' : record?.status ?? 'idle'}
+        .selected=${this.selectedNodeId === id}
+        .stale=${this.stale.has(id) && !!this.previews[id]}
+        @select-node=${this.onNodeSelected}
+      ></graph-node>`;
+    });
+  }
 
-
-    return html`
-      <div
-        title=${stale?"Last rendered image. Inputs have changed.":nothing}
-        class="node-card ${stale?'stale':''} status-${status} ${selected ? 'selected' : ''} ${isChangedRoot ? 'changed-root' : ''} ${node.hidden ? 'hidden-node-revealed' : ''}"
-        tabindex="0" role="button" aria-label=${node.title}
-        @keydown=${(e:KeyboardEvent)=>{if(e.key==='Enter')this.selectNode(node.id);}}
-        data-node=${node.id} style="left:${rect.x}px; top:${rect.y}px; width:${rect.w}px; height:${rect.h}px;"
-        @click=${(e: MouseEvent) => {
-          e.stopPropagation();
-          this.selectNode(node.id);
-        }}
-      >
-        <div class="node-head ${catClass}">
-          <span class="node-title" title="${node.title}">${node.title}</span>
-          <span class="status-dot ${status}" title="${status.replace('_', ' ')}"></span>
-        </div>
-
-        <div class="sockets">
-          <div class="sock-col">
-            ${node.inputs.map(
-              (inp) => html`
-                <div class="sock">
-                  <span class="sock-dot" style="background:${socketColor(inp.value_type)}"></span>
-                  <span>${inp.name}</span>
-                </div>
-              `
-            )}
-          </div>
-          <div class="sock-col right">
-            ${node.outputs.map(
-              (out) => html`
-                <div class="sock">
-                  <span>${out.name}</span>
-                  <span class="sock-dot" style="background:${socketColor(out.value_type)}"></span>
-                </div>
-              `
-            )}
-          </div>
-        </div>
-
-        ${this.renderContent(node)}
-        ${node.execution_class === 'provider' ? html`<div class="model-name">${node.params.model}</div>` : nothing}
-        ${previewUrl
-          ? html`
-              <div class="node-thumb-wrap" style="height:${rect.thumbH}px;">
-                <img class="node-thumb" src="${previewUrl}" alt="${node.title}" />
-              </div>
-            `
-          : nothing}
-
-      </div>
-    `;
+  private onNodeSelected(event: CustomEvent<string>) {
+    this.selectNode(event.detail);
   }
 
   @state() private pendingRun:RunTarget|null=null;
@@ -497,11 +393,12 @@ export class ArtflowApp extends LitElement {
 
   private editorModule?: Promise<unknown>;
   private renderSource(node:ResolvedNode,pipe:ResolvedPipeline){
-    if(this.snapshot)return this.renderContent(node);
+    const preview = html`<node-value .value=${this.content(node)}></node-value>`;
+    if(this.snapshot)return preview;
     if(node.uses==='text.concat@1'||node.uses==='text.format@1')return html`
       <div class="source-links">${Object.values(node.bindings).flat().map(({node:id})=>html`
         <button @click=${()=>this.selectNode(id)}>${pipe.nodes[id].title} &nearr;</button>`)}</div>
-      ${this.renderContent(node)}`;
+      ${preview}`;
     const editable=node.execution_class==='loader'
       ? ['core.load_text@1','core.load_yaml@1'].includes(node.uses)
       : Object.keys(node.params).length>0;
@@ -871,9 +768,7 @@ export class ArtflowApp extends LitElement {
                       `
                     )}
                     ${this.renderWires(layout, run)}
-                    ${layout.visibleNodeIds.map((id) =>
-                      pipe.nodes[id] ? this.renderNodeCard(pipe.nodes[id], layout.nodes[id], run) : nothing
-                    )}
+                    ${this.renderCards(pipe, layout, run)}
                   `
                 : nothing}
             </div>
