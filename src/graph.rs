@@ -279,6 +279,9 @@ pub struct PipelineFile {
   pub id: String,
   #[serde(default)]
   pub groups: BTreeMap<String, GroupSpec>,
+  /// Optional color source node for the viewer backdrop.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub preview_background: Option<String>,
   pub nodes: BTreeMap<String, NodeSpec>,
   pub targets: BTreeMap<String, String>,
 }
@@ -333,6 +336,9 @@ pub struct ResolvedPipeline {
   pub path: PathBuf,
   #[serde(default)]
   pub groups: BTreeMap<String, GroupSpec>,
+  /// Optional color source node for the viewer backdrop.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub preview_background: Option<String>,
   pub nodes: BTreeMap<String, ResolvedNode>,
   pub edges: Vec<ResolvedEdge>,
   pub topo_order: Vec<String>,
@@ -864,7 +870,18 @@ pub fn load_and_validate_pipeline(
     targets.insert(target_name.clone(), sref);
   }
 
+  if let Some(id) = &file.preview_background
+    && !nodes.get(id).is_some_and(|n| n.uses == "core.load_yaml@1")
+  {
+    return Err(ArtflowError::Validation {
+      path: canon_path,
+      node: id.clone(),
+      socket: "preview_background".into(),
+      message: "Expected a YAML color source node".into(),
+    });
+  }
   Ok(ResolvedPipeline {
+    preview_background: file.preview_background,
     id: file.id,
     path: canon_path,
     groups: file.groups,

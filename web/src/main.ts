@@ -682,9 +682,11 @@ export class ArtflowApp extends LitElement {
     const historical = this.isHistoricalRun();
     const layout = this.layout;
     const selected=this.selectedNodeId && pipe?.nodes[this.selectedNodeId];
+    const backgroundNode = pipe?.preview_background && pipe.nodes[pipe.preview_background];
+    const background = backgroundNode ? this.content(backgroundNode) : undefined;
     const studio=selected && !historical && this.content(selected)?.kind==='color';
     return html`
-      <div class="app">
+      <div class="app" style=${background?.kind === 'color' ? '--preview-color:' + background.hex : nothing}>
         <header class="topbar">
           <span class="brand"><img src="/artflow.svg" width="26" height="26" alt="">Artflow</span>
 

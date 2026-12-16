@@ -390,10 +390,10 @@ impl LocalNode for ImageScaleSheetNode {
       title: "Scale Sheet".into(),
       category: "Image".into(),
       execution_class: ExecutionClass::Local,
-      inputs: vec![SocketSpec::required(
-        "images",
-        ValueType::List(Box::new(ValueType::Image)),
-      )],
+      inputs: vec![
+        SocketSpec::required("images", ValueType::List(Box::new(ValueType::Image))),
+        SocketSpec::optional("background", ValueType::Struct("yaml".into())),
+      ],
       outputs: vec![SocketSpec::required("rgba", ValueType::Image)],
     }
   }
@@ -442,10 +442,12 @@ impl LocalNode for ImageScaleSheetNode {
       })
       .unwrap_or_default();
 
-    let bg_hex = ctx
-      .param("background")
-      .and_then(serde_json::Value::as_str)
-      .unwrap_or("#325467");
+    let bg_hex = if let Some(value) = ctx.inputs.get("background") {
+      value.as_struct("yaml")?.0.as_str()
+        .ok_or_else(|| ArtflowError::Other("Expected a hex background color".into()))?
+    } else {
+      ctx.param("background").and_then(serde_json::Value::as_str).unwrap_or("#325467")
+    };
     let bg = parse_hex_rgb(bg_hex)?;
     let max_w = widths.iter().copied().max().unwrap_or(96);
     let cell_w = ctx.param_u32("cell_width", (max_w + 54).max(140))?;

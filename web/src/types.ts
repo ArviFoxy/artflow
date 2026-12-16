@@ -54,6 +54,7 @@ export interface ResolvedPipeline {
   id: string;
   path: string;
   groups?: Record<string, GroupSpec>;
+  preview_background?: string;
   nodes: Record<string, ResolvedNode>;
   edges: ResolvedEdge[];
   topo_order: string[];

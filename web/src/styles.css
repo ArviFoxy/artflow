@@ -109,14 +109,14 @@ p {color:var(--muted);font-size:13px}
 .bg-checker {background:repeating-conic-gradient(#252b34 0 25%,#20252d 0 50%) 50% /24px 24px}
 .bg-dark {background:#101116}
 .bg-light {background:#e9ecf2}
-.bg-game {background:#325467}
+.bg-game {background:var(--preview-color,#325467)}
 .preview-controls {margin-top:10px;gap:4px}
 .preview-controls button {padding:3px 6px;min-height:28px;font-size:12px}
 .preview-controls button.bg-choice {padding:0;width:19px;height:19px;min-height:0;border:1px solid #ffffff26;border-radius:50%}
 .preview-controls .bg-choice.active {outline:2px solid var(--accent);outline-offset:1px;margin:0 2px}
 .preview-controls button.bg-choice.bg-checker {background:repeating-conic-gradient(#717b8b 0 25%,#c1cad6 0 50%) 50% /10px 10px}
 .preview-controls button.bg-choice.bg-light{background:#e9ecf2}
-.preview-controls button.bg-choice.bg-game{background:#325467}
+.preview-controls button.bg-choice.bg-game{background:var(--preview-color,#325467)}
 .preview-controls button.bg-choice.bg-dark{background:#0a0b0e}
 .preview-controls button.bg-choice:hover{outline:1px solid #fff}
 .run-item {display:block;text-align:left;width:100%;padding:12px;border-radius:9px;color:inherit;background:transparent;cursor:pointer;margin-top:5px;white-space:normal}
