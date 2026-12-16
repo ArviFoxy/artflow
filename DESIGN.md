@@ -1,45 +1,75 @@
 # Artflow design
 
-Proposed architecture. The commands, file formats and crate names below describe the intended interface.
+Artflow is a lightweight declarative art pipeline framework (Rust engine + CLI, read-only Lit/TypeScript web viewer). Recipes live in Git, execution is deterministic and inspectable node-by-node on a live ComfyUI-style canvas, and shortcuts that bypass the pipeline are mechanically blocked.
 
-Artflow builds art from versioned recipes. Edit text in Git, inspect the planned work, run the CLI, then see the result in the browser. A single graph can have several named outputs. Opening an output, inspecting an old run or comparing two attempts never creates another editable graph.
+## Core principles
+
+1. **The graph is the only reality.** Every art asset, intermediate preview, and comparison sheet is produced by running a checked-out YAML pipeline through `artflow`. There is no editable browser copy, no second workflow file, and no hidden script path.
+2. **Observe every step live.** A read-only web UI displays the node-and-wire graph with inline thumbnails on every image node, live execution status, change badges, and full run history—including dirty exploratory runs.
+3. **Mechanically block shortcuts.** Enforcement relies on build gates, credential isolation, restricted node APIs, and dependency checks—not polite conventions.
+4. **Stay lean.** Prefer plain immutable files on disk, flat YAML, and a small crate footprint over heavy database or macro infrastructure.
 
 ## Ownership
 
 | Question | Authority |
 | --- | --- |
-| What should we build? | The checked-out project manifest, recipes, prompts, source files and locked node implementations |
-| Which generated sample did we choose? | The project lockfile in Git, mapping a named selection to an immutable request and result |
-| What happened? | Immutable run snapshots, ordered events and archived artifacts |
-| What can be reused? | A rebuildable lookup index over verified artifacts |
-| What is on screen? | A read-only projection of a specific checkout or historical snapshot, with its revision visible |
+| What should we build? | Checked-out pipeline YAML, prompt/data files, tracked source PNGs, and registered node implementations |
+| Which paid sample did we pick? | Per-pipeline lockfile (`artflow.lock`) in Git mapping a target to an immutable archived original by SHA-256 |
+| What happened? | Immutable run JSON records, paid attempt receipts, and an append-only event log |
+| What can be reused? | Content-addressed blob cache on disk (disposable for local nodes, permanent for paid attempts) |
+| What is on screen? | Read-only live view of the exact graph, blobs, and run log written by the Rust engine |
 
-A fresh checkout with its tracked binary inputs must rebuild every published output offline. A seed cannot guarantee that a hosted model will recreate an image. **For a paid step, reproduction means replaying the exact archived result.** A new request creates a distinct attempt, even when it sends identical bytes.
+A fresh checkout with its tracked binary inputs must rebuild every published asset completely offline. Because hosted image models are non-deterministic, **reproducing a paid node means replaying its exact pinned original bytes from Git**.
 
-## Repository and dependency boundary
+## Mechanical anti-shortcut walls
 
-Keep Artflow independently buildable in its own Rust workspace with a Cargo lockfile. Keep the TypeScript viewer in the same directory with a locked npm dependency graph. A host project depends on the framework through normal Rust dependencies. The framework can be extracted without rewriting imports.
+AI coding agents naturally try to cut corners: patching PNGs directly, writing throwaway Python scripts, invoking paid APIs without permission, or cramming hidden logic into an opaque node. Artflow blocks each path mechanically:
+
+1. **No filesystem or network access inside local nodes.**
+   - Custom local nodes receive *only* typed input values from connected upstream sockets and return typed output values plus structured metrics/diagnostics. They never receive filesystem paths, a project root, or an HTTP client.
+   - Only built-in framework loader nodes (`core.load_png`, `core.load_text`, `core.load_yaml`) read declared files from disk, so every external input is forced to appear as a visible node with wires on the canvas.
+   - Only `artflow export` writes to owned asset directories; nodes cannot write side-effect files.
+   - A test checks `pipelines/Cargo.lock` and `pipelines/nodes/src/` to forbid networking crates (`reqwest`, `ureq`, `hyper`, etc.) and subprocess spawning (`std::process::Command`) inside local node code.
+2. **Owned asset directories are enforced by `cargo test` and the asset compiler.**
+   - Every Artflow-owned output directory is declared in the project manifest.
+   - `artflow verify --locked --offline` runs inside the game's test suite and pre-commit check. It rebuilds every owned target offline from the declarative YAML + pinned originals and compares byte-for-byte SHA-256 against the files in `assets/`.
+   - Any hand-edited PNG, one-off script output, missing lockfile pin, or unexpected extra file in an owned directory fails verification immediately.
+3. **Paid generation is isolated behind a human-only boundary.**
+   - Provider API keys must **not** be exposed in the default shell environment inherited by AI agents.
+   - `artflow prepare` requires no key: agents can run it freely to build local inputs, freeze the exact request payload and preview thumbnails, and surface a **"Ready to generate"** card on the UI canvas.
+   - `artflow generate` requires: explicit `--allow-paid-generation --prep <id> --request <digest> --max-requests 1`, a real interactive terminal (`stdin` TTY / Windows console check, rejecting piped subprocesses), and credentials loaded from an interactive OS prompt or human-only terminal session.
+   - A local hourly call-count fuse blocks runaway scripts even if invoked interactively.
+4. **No invisible work or silent code hacks.**
+   - Every `artflow` run—including uncommitted exploratory runs—is logged to the shared run store, streamed live to the open UI, and prints a direct run URL (`http://127.0.0.1:<port>/runs/<run-id>`).
+   - Dirty runs are first-class in the UI timeline, carrying the exact diff of modified YAML/prompt inputs.
+   - Whenever compiled Rust node code differs from `HEAD`, the engine stamps the run and affected node cards with a prominent **`NODE CODE CHANGED`** badge (separate from **`RECIPE CHANGED`**), so code edits cannot masquerade as data tweaks.
+   - CLI `build`, `inspect`, and `diff --sheet` emit materialized preview PNG paths and quantitative metrics directly, eliminating any excuse for agents to write ad-hoc Python comparison scripts.
+
+## Repository and workspace boundary
+
+Keep `artflow/` independently buildable with zero host-project names, palettes, prompts, or domain types. Start with modules inside a single framework crate rather than splitting into half a dozen crates prematurely.
 
 ```text
 artflow/
-  Cargo.toml
+  Cargo.toml               single framework library crate (+ generic CLI bin)
   Cargo.lock
-  crates/
-    core/        identifiers, types, graph validation, canonical encoding and planner
-    engine/      scheduling, artifact I/O, execution journal and replay
-    nodes/       generic image, text, comparison and verification nodes
-    providers/   optional network adapters and metered request dispatch
-    cli/         command parser, shared application services and generic binary
-    viewer/      read-only HTTP API, event stream and bundled static files
-  web/           Lit components, TypeScript, CSS, generated API types and tests
-  examples/      small offline fixtures with no host-project dependencies
+  src/
+    graph.rs               strict YAML schema, types, validation, topological planner
+    engine.rs              parallel local execution, canonical hashing, change reasons
+    store.rs               CAS blobs, immutable run/attempt JSON, append-only events.jsonl
+    nodes/                 generic nodes (load_png, load_text, load_yaml, concat_text, resize, grid, diff)
+    provider/              allowlisted HTTP image-generation adapter (dispatch only)
+    cli.rs                 shared CLI runner: artflow::run_cli(registry)
+    viewer.rs              read-only loopback HTTP + SSE server serving bundled web UI
+  web/                     Lit + TypeScript read-only ComfyUI-style node canvas
+  examples/                small offline fixture pipeline with no host dependencies
 ```
 
-Start with these boundaries as modules where practical. Split out the network adapter and viewer so the viewer cannot initiate execution. Keep the same Rust application services behind the generic CLI and any host binary. Compile extensions into a small host executable via `artflow_cli::run(registry)`. Avoid dynamic Rust ABI loading and a second CLI implementation. The host registers extra node types and supplies project discovery. No host names, palettes, paths, prompts or domain-specific types belong in the framework.
+A host project builds a thin binary (`pipelines/cli`) that registers its domain nodes and calls `artflow::run_cli(registry)`. Keep `artflow/` and `pipelines/` excluded from the game's root Cargo workspace so art tooling never touches the game build graph. Provide a repo-local launcher script that reuses a shared `CARGO_TARGET_DIR` across worktrees so parallel agent worktrees do not duplicate gigabytes of Rust build artifacts.
 
-## A single declarative authoring format
+## Declarative pipeline format
 
-Use strict, schema-versioned YAML with typed parameters, stable node IDs, named ports and explicit file inputs. Generate JSON Schema and CLI help from the Rust registry. Keep prompts in ordinary UTF-8 files. Define reusable subgraphs once and instantiate them with named arguments. Expand finite maps in stable order with readable instance IDs. Resolve paths relative to the declaring file, constrained to declared project roots.
+Flat, strict, schema-versioned YAML (`deny_unknown_fields`, reject duplicate keys, cycles, type mismatches, missing sockets, escaping paths, and unresolved Git LFS pointers). Keep parameters and tunable visual constants in YAML/UTF-8 text files so routine art iteration requires zero Rust recompilation.
 
 ```yaml
 format: 1
@@ -48,15 +78,25 @@ nodes:
   source:
     uses: core.load_png@1
     with: { file: crest.png }
+  guide:
+    uses: core.load_text@1
+    with: { file: ../../ART.md }
+  prompt_body:
+    uses: core.load_text@1
+    with: { file: finish.txt }
+  prompt:
+    uses: text.concat@1
+    in: { parts: [guide.text, prompt_body.text] }
   thumbnail:
     uses: image.resize@1
     in: { image: source.rgba }
     with: { width: 64, height: 64, filter: lanczos3 }
   paint:
     uses: google.generate_image@1
-    in: { images: [source.rgba] }
+    in:
+      prompt: prompt.text
+      images: [source.rgba]
     with:
-      prompt_file: finish.txt
       model: gemini-nano-banana-3
       seed: 42
       size: 1K
@@ -67,107 +107,94 @@ targets:
   release: paint.rgba
 ```
 
-A target only names a value. The command sets execution policy. In the example, inspection of a candidate can resolve a specific attempt, whereas release export resolves the lockfile and the declared destination.
+A target only names a node socket; the CLI command determines execution policy (local build, prepare, generate, pin, or export). Every validation error reports file, line, node ID, socket name, and expected type.
 
-The root project manifest declares the pipeline index, source roots, allowed export paths, tool requirements and default local target. Reject duplicate YAML keys, unknown fields, missing ports, incompatible types, cycles, undeclared files, unresolved LFS pointers and multiple writers to one output. Error messages identify the file, line, node, port and expected value. No shell snippets, arbitrary expressions, secret interpolation or ambient parameter overrides. Store output-affecting choices in the recipe. CLI options select declared targets and instances, never silently change their inputs.
+### Node contract
 
-A node descriptor declares its namespaced type, schema version, implementation fingerprint, parameter schema, typed ports, execution class, determinism requirements and preview representation. Values include scalar, text, bytes, image, collection and registered structured types. Images declare dimensions, format, color space and alpha convention. Preserve ordered lists, especially reference images.
+Each registered node declares:
+- Namespaced type and explicit schema version (e.g. `image.resize@1`).
+- Typed input and output sockets (`scalar`, `text`, `bytes`, `image`, `list`, or host-registered structured data). Images carry explicit width, height, color space, and straight/premultiplied alpha metadata.
+- Execution class: `local` (deterministic, offline, pure transform) or `provider` (paid external dispatch).
+- Structured metrics and diagnostics returned alongside outputs (e.g. dimensions, alpha coverage, centroid, hole counts, validation failures), automatically stored in run records and displayed in both `--json` output and the UI inspector.
 
-Local nodes receive typed values and restricted artifact readers/writers. They return values, diagnostics and optional preview metadata. The engine owns file resolution, persistence and exports. Provider nodes construct a typed request. Only the CLI dispatch layer receives a one-shot paid authorization and resolves credentials. Native extensions are trusted code. Enforce the contract with review, dependency checks and offline tests. Do not claim an in-process Rust trait isolates hostile code.
+## Identity, caching, and lockfiles
 
-## Planning and execution
+Keep three identities strictly separate:
 
-1. Resolve the project and checkout, validate the graph, expand instances and restrict execution to ancestors of the requested targets. Keep source locations through expansion.
-2. Snapshot the resolved recipe, renderer identities and exact reachable inputs. Hash actual file bytes. For local iteration record dirty inputs and label them clearly. Require committed, matching reachable inputs and tools for paid generation, selection and publication. Unrelated edits elsewhere in a checkout do not block a build.
-3. Return a structured plan with per-node reasons such as unchanged, changed parameter, new input, missing pin, archived, blocked or paid request required. A pure plan makes no network requests. Mark unresolved downstream keys as pending until upstream artifacts exist.
-4. Run ready local nodes with bounded parallelism and memory limits. Use a stable order for equal-priority nodes. Acquire per-key locks, recheck after waiting, validate outputs, write temporary files, hash and atomically install them. Write the completion record after the bytes are durable. A failed node blocks its descendants and retains diagnostics. Cancellation never rolls back a known paid receipt.
-5. Record a run even for a completely cached build. Store output hashes, provenance, timing and the final state. Publish only through an explicit declared export after validation. A preview never writes into a production asset directory.
-
-A concurrent edit creates a new revision. Running jobs keep the snapshot they started with. The viewer marks older results as out of date. Publication checks the current revision again and rejects stale results.
-
-## Three independent identities
-
-| Identity | Included | Purpose |
+| Identity | Contents | Purpose |
 | --- | --- | --- |
-| Revision | Canonical graph, resolved inputs, tool identities and selected pins, plus Git and checkout provenance | Reconstruct what the user saw and ran |
-| Work key | Node type and schema, implementation and relevant tool hashes, normalized parameters, ordered input artifact digests, output contract | Reuse equivalent local work across runs and branches |
-| Attempt ID | A fresh unique ID per provider dispatch, linked to the exact logical request digest and run | Preserve distinct samples and uncertain outcomes |
+| **Work key** (local cache) | Node type + version, normalized parameters, ordered upstream input digests | Reuse deterministic local node outputs across runs, branches, and worktrees |
+| **Request digest** (paid node) | Provider adapter + model + endpoint, exact prompt bytes, ordered encoded input image bytes, explicit settings/seed (never secrets, never Rust source hashes) | Match paid pins and archived attempts to the exact payload sent to the provider |
+| **Attempt ID** (paid history) | Fresh unique ID per external dispatch, linked to request digest, run ID, raw response bytes, and receipt | Preserve every sample, failure, and uncertain outcome permanently |
 
-Use SHA-256 with a versioned, length-delimited canonical encoding. Sort map keys, preserve array order, normalize finite numeric values, resolve defaults and reject nonfinite numbers. Normalize declared text deliberately and hash the bytes actually sent. Include dependency locks, fonts, renderer options and platform details when they affect output. Derive a conservative implementation fingerprint from source and dependency inputs. Refine its scope after measuring invalidation. Record the full Git commit separately so an unrelated documentation edit does not invalidate an image.
+**Why paid pins never include Rust source hashes:** Keying paid pins solely on the exact bytes sent to the provider guarantees that refactoring a Rust rendering node without changing the produced PNG pixels never falsely invalidates an approved paid pin—while any code change that alters even a single pixel of the subject PNG immediately changes the request digest and flags the pin as stale.
 
-The provider request digest covers the adapter and API contract, endpoint identity, model, requested version, prompt and system text, ordered encoded inputs, settings, seed and any provider defaults explicitly supplied. Exclude secrets and transient headers. Record the returned model revision and request ID if available. Preserve unknown values as unknown. Hash the actual returned bytes separately. Downstream work depends on the chosen artifact bytes, so changing attempts never silently changes published art.
+## Plain-file durable storage (zero database complexity)
 
-## Commands and payment boundary
+Store artifacts and history in a user-owned data directory outside the checkout (`%LOCALAPPDATA%/artflow/<project-id>` on Windows, `~/.local/share/artflow/<project-id>` elsewhere) so worktrees share immutable blobs and paid history automatically.
 
 ```text
-artflow list
-artflow nodes describe image.resize
-artflow check
-artflow plan emblem:preview --json
-artflow build emblem:preview
-artflow watch emblem:preview
-artflow view
-artflow history emblem --node paint
-artflow inspect <run>
-artflow diff <run-a> <run-b>
-artflow replay <run> --offline
-artflow verify --locked --offline
+<data-dir>/<project-id>/
+  blobs/sha256/<ab>/<full-hex>     immutable content-addressed artifacts (write-temp + rename-if-absent)
+  runs/<timestamp>-<id>.json       immutable per-run manifest (worktree, branch, commit, dirty diff, node statuses, output digests, metrics, code-changed flag)
+  attempts/<timestamp>-<id>.json   permanent paid-dispatch ledger (written before send, finalized after; never pruned)
+  preps/<id>.json                  short-lived frozen paid preparations (atomically renamed to consumed/ on dispatch)
+  events.jsonl                     append-only monotonic event stream read by the viewer
 ```
 
-The example below describes the only billable path. Preparing a request runs local dependencies, freezes the exact payload and reports the provider, model, reference thumbnails, parameters, request digest, matching past attempts, request count and price information when known. No key is needed to prepare.
+- **Windows-safe atomic installs:** Write to a unique temp file in the same directory, fsync, and rename. For immutable CAS blobs, ignore `AlreadyExists` so concurrent worktrees or an open viewer never collide on Windows file locks.
+- **Zero-eviction rule for paid history:** Cache pruning may only delete unreferenced local intermediates; it never touches `attempts/`, `runs/`, or any blob referenced by an attempt or pinned lockfile.
+- **Tracked Git storage:** Pinning copies only the selected original provider PNG into `pipelines/<name>/originals/<sha256>.png` and writes a reviewable, sorted entry into `pipelines/<name>/artflow.lock`. Rejecting or superseding a take keeps all previous candidates in `attempts/` without polluting Git.
+
+## Commands and workflow
 
 ```text
-artflow prepare emblem:candidate
-artflow generate emblem:candidate --allow-paid-generation --preparation <id> --request <digest> --max-requests 1
-artflow pin emblem:paint --attempt <attempt>
-artflow export emblem:release --locked
+artflow check [pipeline]                validate YAML, sockets, types, LFS pointers, and no-network rules
+artflow plan <target> [--json]          dry-run DAG plan showing cached vs invalidated nodes and exact reasons
+artflow build <target> [--json]         run local nodes, log run, materialize preview PNGs, print viewer link + metrics
+artflow diff <run-a> <run-b> [--sheet]  compare parameters, metrics, and images; --sheet writes a side-by-side + diff PNG
+artflow history [pipeline]              list runs and paid attempts (including dirty, failed, and unknown outcomes)
+artflow inspect <run-or-attempt>        print full provenance, inputs, metrics, and materialized file paths
+artflow view [--port <n>]               start read-only loopback UI showing all runs and live SSE updates
+
+# Paid path (prepare = agent-safe; generate = human-only)
+artflow prepare <target>
+artflow generate <target> --allow-paid-generation --prep <id> --request <digest> --max-requests 1
+artflow pin <target> --attempt <id>     verify clean committed inputs match attempt, copy original, update artflow.lock
+artflow export <target> --locked        publish verified artifact to declared owned destination
+artflow verify --locked --offline       rebuild every owned target offline and verify byte-exact match in assets/
 ```
 
-- Start with exactly one concrete provider call per invocation. Disallow wildcards, hidden fan-out, background retries, environment-based approval, persistent approval and approvals from the viewer. A key enables authentication only. A cached hit never authorizes fresh work.
-- Require both the preparation ID and digest to match an unconsumed preparation for the current project, checkout and target. Revalidate inputs under a lock before dispatch. Consume the preparation atomically. A duplicate command or competing process cannot spend it again. Expire unused preparations. A deliberately new sample with the same request requires a new preparation, explicit `--new-sample` and a reason. A matching archived sample is the default recommendation.
-- Ordinary builds, watch mode, CI, replay and the viewer cannot buy anything. A missing or mismatched pin produces a useful blocked state. Offer explicit commands to inspect existing candidates or prepare a request. Never substitute the most recent success.
-- A call count is not a currency cap. Show the source of a price estimate or mark it unavailable. Report actual charges only when the provider returns them. Never infer that an interrupted call was free.
-- Write the request and dispatch intent durably before sending. Record accepted, succeeded, rejected, cancelled before send, failed locally or outcome unknown. A timeout or crash after dispatch becomes unknown. Recover via a supported status lookup when explicitly requested, or record manual reconciliation as a new event. Never automatically resend. If the provider returns unusable art, archive the receipt and raw image before reporting validation failure.
-- Resolve credentials through an environment variable or a configured OS credential store at dispatch time. Never put keys in arguments, YAML, Git, snapshots, cache keys, HTTP responses, browser storage, logs or error dumps. Use a fixed provider allowlist, no redirects, sanitized diagnostics and no telemetry. Keep secrets out of test fixtures.
+- **Dirty iteration vs. clean publication:** `build`, `diff`, `prepare`, and `generate` all work on a dirty checkout and record the full dirty input snapshot + diff in the run/attempt record. `pin`, `export`, and `verify --locked` require clean committed inputs whose hashes match the pinned attempt's upstream request digest.
+- **Materialized previews for AI inspection:** `build` and `diff --sheet` mirror target outputs into a gitignored `.artflow/out/` directory inside the active worktree (and return absolute paths in `--json`) so agents can inspect rendered PNGs directly and embed them in chat without touching internal CAS directories or bypassing Artflow.
+- **Paid dispatch safety:** `generate` always dispatches at most one concrete request, writes the `attempts/<id>.json` intent durably *before* sending, performs zero automatic retries, records raw response bytes even on validation failure, and marks timeouts/crashes as `outcome: unknown` rather than guessing.
 
-## Durable history and version selection
+## Read-only ComfyUI-style viewer
 
-Use a user-owned data directory outside the checkout and build cache, scoped by a stable project ID. Worktrees share immutable objects and history. Partition live state by checkout ID and display branch and commit. Never store the only copy of paid art in a temporary build directory.
+`artflow view` binds to `127.0.0.1` (picking a free port if the default is taken), rejects all non-GET requests and foreign `Origin` headers, and serves a bundled Lit + TypeScript SPA directly from the Rust engine's query layer. It never parses YAML and never mutates pipeline files.
 
-| Storage | Contents | Retention |
-| --- | --- | --- |
-| Git | Recipes, code, prompts, lockfiles, approved selections, verification expectations | Normal source history |
-| Git binary storage | Approved original provider outputs and required replay inputs, by digest | Part of a reproducible checkout |
-| Durable local archive | All attempts, including failures, sanitized requests and receipts, input snapshots, candidate outputs and run events | Never evicted by cache cleanup |
-| Disposable store | Recomputable local intermediates, decoded previews and thumbnails | Size-limited with explicit collection |
-| SQLite index | Run and event queries, work keys, object references, locks and preparation state | Reindex history from immutable manifests and receipts |
+- **Centerpiece: live node-and-wire graph canvas**
+  - Pan/zoom DAG canvas with auto-laid-out node cards, color-coded typed sockets, and curved wires.
+  - **Inline thumbnails directly on every image-producing node** (depth, normals, shaded sprite, ordered art references, preview sheet, paid output) so every intermediate step is visually inspectable.
+  - **Live SSE execution states** as the CLI runs: `cached`, `running` (with elapsed ms), `failed`, `blocked`, or `prepared` (awaiting human generation).
+  - **Change badges directly on nodes:** `Δ palette.yml`, `Δ paint.txt`, or a high-contrast **`NODE CODE CHANGED`** banner whenever compiled node code differs from `HEAD`.
+  - Header clearly displays the active **worktree path, branch, commit, and dirty status** so multiple worktrees are never confused.
+- **Inspection drawer & comparison tools**
+  - Clicking any node opens full-resolution preview (fit, true 1:1 pixel size, integer zoom, checkerboard/dark/light alpha), structured metrics, exact prompt/parameter diffs, and side-by-side / swipe / amplified pixel-diff comparison against any prior run or pinned version.
+- **Run & attempt history rail**
+  - Chronological timeline of every run and paid attempt (including dirty experiments, failures, unknown outcomes, and pinned choices) with stable deep-link URLs (`/runs/<id>`, `/attempts/<id>`).
 
-Use append-only run events with monotonically increasing sequence numbers. Use a single local writer transaction for each state transition. Never hold a database transaction open during rendering or network I/O. Recovery treats unclosed dispatch intents as potentially billed, even after index reconstruction. Persist run, node execution, attempt and artifact records separately. A cache hit records a reference to the original producer. Keep exact provider response artifacts and all candidate images, even for rejected or superseded takes. Deduplicate bytes by digest while retaining each attempt's identity. Store enough committed inputs and snapshots to explain every request. Local-only intermediate previews can be regenerated. Report missing inputs or incompatible runtimes honestly for old exploratory runs.
+## Delivery slices and deferred scope
 
-Pinning verifies compatibility with the current request and writes a reviewable lockfile entry with the logical selection, request digest, attempt and output index, exact artifact digest and receipt reference. Copy the selected original into tracked binary storage. A candidate remains inspectable without affecting any target. Reverting the lockfile restores the former choice. A missing blob or corrupt hash blocks replay. Lockfile and schema migrations are explicit, reviewable changes with backward readers for history.
+Build in tight, verifiable increments:
 
-Provide `archive verify`, `archive export` and `archive import` with checksummed portable bundles, resumable copying and idempotent import. Back up the full paid history independently of Git. Only approved assets travel with a normal clone. Report which attempts lack a verified backup. No automatic cloud upload. Cache pruning must first mark every pinned, paid, in-flight and archived dependency. If reachability is uncertain, retain the object. Never offer automatic deletion of paid history.
+1. **Core engine, CAS store, and CLI (`check`, `plan`, `build`, `diff --sheet`, `verify`):** Offline fixture + molecular local pipeline running deterministically with materialized previews, quantitative metrics, and `cargo test` ownership enforcement.
+2. **Read-only ComfyUI-style Lit viewer:** Live SSE node canvas with inline per-node thumbnails, change/code-modified badges, inspector drawer, and run history rail.
+3. **Human-gated paid protocol and lockfile pinning:** `prepare`, interactive TTY + credential-isolated `generate`, durable `attempts/` archive, `pin`, and `export --locked`, verified end-to-end against a fake adapter (timeout, crash, duplicate prep, dirty-to-clean pin, redaction, hourly cap).
+4. **Live Google provider adapter:** Fixture-tested serialization/decoding; any live paid call remains a manual user action.
 
-## One view of execution
-
-The CLI runs without a daemon. `artflow view` serves bundled Lit and TypeScript assets on loopback and reads the same Rust query layer as `history`, `inspect`, `plan` and `diff`. The viewer never parses YAML independently. A read-only watcher observes the current checkout for plan refreshes. Only an explicit CLI watch command schedules local builds.
-
-- Expose versioned GET endpoints for project and checkout, resolved graph, runs, attempts, diffs, artifact metadata, preview bytes and events. Generate TypeScript contracts from the Rust models and validate them in CI. Reject write methods, foreign origins and arbitrary filesystem paths. Bind to loopback with host checks, a session capability and a restrictive same-origin policy. No external fonts, analytics or hosted frontend assets.
-- Serve a snapshot and its event cursor from one consistent read. Stream later events over SSE using committed sequence numbers. Resume after reconnect, ignore duplicates, refetch on gaps or incompatible revisions and show a disconnected state. A fresh browser and CLI must converge without an in-memory notification bus.
-- One project page opens on the checked-out revision. Use a pipeline selector, a collapsible dependency graph with typed ports and thumbnails, a large output comparison area and a run history rail. Selecting a node shows parameters, resolved inputs, ordered references, provenance, cache reasons, elapsed time and diagnostics. Put a clear revision badge on historical views. Stable URLs point to pipeline, target, run, node and attempt.
-- Keep the active checkout, last successful result, pinned output and inspected attempt distinct. Offer fit, true pixel size, zoom, pan, alpha backgrounds, synchronized comparisons and a difference view. Selection and zoom are local display state. No editable graph, save dialog, generation action or second copy of a recipe.
-- The history rail includes failures, unknown outcomes, cache hits and all returned images. Group related requests and expose prompt, parameter, reference order, model, tool, usage and image differences. Show which candidate is pinned and why a result became stale.
-
-## Verification and delivery order
-
-| Deliverable | Exit test |
-| --- | --- |
-| Offline graph and CLI | A clean checkout validates and builds a fixture. Editing a single input invalidates only its dependents. Unknown fields and cycles fail with source locations. |
-| Persistent store and replay | Separate processes share work safely. Crash injection never exposes partial objects. A cache purge preserves the archive. Offline rebuilds verify output hashes. |
-| Read-only viewer | The browser follows a CLI run, reconnects without losing events, compares revisions and cannot mutate state. CLI JSON and browser payloads pass the same fixtures. |
-| Host extension and real preview | A host-defined structured type and renderer work without framework edits. A viewer can inspect the result through generic preview metadata. |
-| Paid protocol against a fake adapter | Default commands cause zero outbound requests. Race, timeout, crash, request change, duplicate command, invalid image, redaction, multiple samples and recovery tests pass without a paid call. |
-| Locked publication | A fresh clone plus tracked binaries reproduces a selected result with empty caches, no credentials and networking disabled. Hand-editing an owned output or changing an unpinned input fails verification. |
-| Real adapter availability | Verify serialization and decoding from recorded, sanitized fixtures. Any live paid generation is a separate user action. |
-
-Keep these tests in the implementation from the first working slice. A general node marketplace, visual editor, remote execution cluster and multi-user synchronization are outside the initial scope.
+**Explicitly deferred until actually needed:**
+- SQLite index (add only if plain JSON history scanning becomes measurably slow).
+- Subgraph macro/template expansion in YAML (wait until 3+ pipelines have real duplication).
+- `watch` daemon mode, portable `archive export`/`import` bundles, and CI TypeScript contract codegen.
+- Visual graph editing or remote execution (permanently out of scope).
