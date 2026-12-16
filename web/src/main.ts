@@ -1,3 +1,4 @@
+import {submitRun, sameNode, type RunTarget, type SendRun} from './execution';
 import {keyed} from 'lit/directives/keyed.js';
 import {diffLines} from 'diff';
 import {liveOutputs, priorVersions, type Version} from './live';
@@ -14,7 +15,6 @@ import type {
   AttemptRecord,
   NodeRunRecord,
   ContentPreview,
-  PrepRecord,
   ProjectPayload,
   ResolvedNode,
   ResolvedPipeline,
@@ -60,7 +60,7 @@ export class ArtflowApp extends LitElement {
   @state() private selectedNodeId: string | null = null;
   @state() private sidebarTab: 'inspector' | 'history' = 'inspector';
   @state() private sseConnected = false;
-  @state() private runningNodes: Set<string> = new Set();
+  @state() private runningNodes = new Map<string,string>();
   @state() private showHidden = false;
   @state() private layout: ElkLayoutResult | null = null;
   @state() private layoutError: string | null = null;
@@ -209,17 +209,14 @@ export class ArtflowApp extends LitElement {
 
   private handleEvent(ev: StoreEvent) {
     if (ev.pipeline_id !== this.selectedPipeline) return;
-    if(ev.kind==='source_saved' && !this.snapshot) {
-      this.confirmation=null;
-      if (!this.dirty && ev.node_id===this.selectedNodeId) this.resetDraft();
+    if (ev.kind === 'source_saved' && !this.snapshot && !this.dirty && ev.node_id === this.selectedNodeId) {
+      this.resetDraft();
     }
-    if (ev.kind === 'node_started' && ev.node_id) {
-      const next = new Set(this.runningNodes);
-      next.add(ev.node_id);
-      this.runningNodes = next;
-    } else if (ev.kind === 'node_finished' && ev.node_id) {
-      const next = new Set(this.runningNodes);
-      next.delete(ev.node_id);
+    if (ev.kind === 'node_started' && ev.node_id && ev.run_id) {
+      this.runningNodes = new Map(this.runningNodes).set(ev.run_id, ev.node_id);
+    } else if (ev.kind === 'node_finished' && ev.run_id) {
+      const next = new Map(this.runningNodes);
+      next.delete(ev.run_id);
       this.runningNodes = next;
     } else if (
       ev.kind === 'run_finished' || ev.kind === 'run_failed' || ev.kind === 'source_saved' ||
@@ -227,9 +224,11 @@ export class ArtflowApp extends LitElement {
       ev.kind === 'attempt_finalized' ||
       ev.kind === 'pin_updated'
     ) {
-      this.runningNodes = new Set();
-      if (!this.isHistoricalRun() && ev.kind === 'run_finished' && ev.run_id) {
-        this.activeRunId = ev.run_id;
+      if(ev.kind==='run_finished'||ev.kind==='run_failed'){
+        const next = new Map(this.runningNodes);
+        if(ev.run_id) next.delete(ev.run_id);
+        else for(const [run,id] of next) if(id===ev.node_id) next.delete(run);
+        this.runningNodes=next;
       }
       void this.loadAll();
     }
@@ -256,7 +255,7 @@ export class ArtflowApp extends LitElement {
     this.activeRunId = run.run_id;
     this.selectedPipeline = run.pipeline_id;
     this.selectedNodeId = null;
-    this.confirmation = null;
+
     this.versionId='';
     window.history.replaceState({}, '', live ? '/' : `/runs/${run.run_id}`);
     if (!live) {
@@ -435,7 +434,7 @@ export class ArtflowApp extends LitElement {
   private renderNodeCard(node: ResolvedNode, rect: PositionedNode | undefined, run: RunRecord | null) {
     if (!rect) return nothing;
     const rec = run?.nodes[node.id];
-    const isRunning = this.runningNodes.has(node.id);
+    const isRunning = Array.from(this.runningNodes.values()).includes(node.id);
     const status = isRunning && !this.snapshot ? 'running' : rec?.status ?? 'idle';
     const selected = this.selectedNodeId === node.id;
     const isChangedRoot =
@@ -501,64 +500,60 @@ export class ArtflowApp extends LitElement {
     `;
   }
 
-  @state() private busy = false;
+  @state() private pendingRun:RunTarget|null=null;
   @state() private runMessage = '';
-  @state() private confirmation: {node:string; mode:string; prep:PrepRecord; prompt:string} | null = null;
 
-  private async executeNode(node: ResolvedNode, mode: string, confirm = false) {
-    if (this.busy || this.dirty || this.snapshot) return;
-    const pending = this.confirmation;
-    this.busy = true;
-    this.confirmation = null;
-    this.runMessage = '';
-    try {
-      const res = await fetch('/api/v1/run',{
-        method:'POST',
-        headers:{'Content-Type':'application/json','X-Artflow-Session':document.querySelector<HTMLMetaElement>('meta[name="artflow-session"]')?.content ?? ''},
-        body:JSON.stringify({pipeline_id:this.selectedPipeline,node_id:node.id,mode,
-          ...(confirm && pending ? {prep_id:pending.prep.prep_id, request_digest:pending.prep.request_digest} : {})}),
-      });
-      const data = res.headers.get("content-type")?.includes("application/json") ? await res.json() : {error:await res.text()};
-      if (!res.ok) throw Error(data.error ?? 'Could not run this node');
-      this.activeRunId = data.run.run_id;
-      await this.loadAll();
-      if (this.selectedNodeId !== node.id) return;
-      if (data.preparation) {
-        const prep: PrepRecord = data.preparation;
-        const response = await fetch(`/api/v1/blobs/${prep.prompt_sha256}/text`);
-        if (!response.ok) throw Error('Could not load the prompt for review');
-        const {text} = await response.json();
-        if (this.selectedNodeId === node.id && !this.snapshot && prep.pipeline_id === this.selectedPipeline) {
-          this.confirmation = {node:node.id,mode,prep,prompt:text};
-        }
-      } else {
-        this.runMessage = data.run.status==='succeeded' ? 'Run complete' : data.run.nodes[node.id]?.error ?? data.run.status;
-      }
-    } catch(err) { this.runningNodes = new Set(); this.runMessage=String(err); }
-    finally { this.busy=false; }
+  private promptFor(node:ResolvedNode){
+    const ref=node.bindings.prompt?.[0];
+    const input=ref && this.activePipelineGraph()?.nodes[ref.node];
+    const preview=input && this.content(input);
+    return preview?.kind==='text' ? preview.text : undefined;
   }
 
-  private renderRun(node: ResolvedNode) {
-    if(this.isHistoricalRun()) return nothing;
+  private async executeNode(node:ResolvedNode,mode:'single'|'with_dependencies'){
+    if(this.pendingRun || this.dirty || this.snapshot)return;
+    const target={pipeline_id:this.selectedPipeline,node_id:node.id};
     const paid=node.execution_class==='provider';
-    const pending=this.confirmation;
-    if(pending?.node===node.id) return html`<div class="confirm">
-      <p>Review one billable request to Google using ${pending.prep.model}.</p>
-      <div class="prep-thumbs">
-        ${pending.prep.input_image_sha256s.map((sha,i)=>html`<img src="/api/v1/blobs/${sha}/png" alt="Input ${i+1}" />`)}
+    const prompt=this.promptFor(node);
+    if(paid && (!this.project?.paid_enabled || prompt===undefined))return;
+    const send:SendRun=async command=>{
+      const res=await fetch('/api/v1/run',{
+        method:'POST',
+        headers:{'Content-Type':'application/json','X-Artflow-Session':document.querySelector<HTMLMetaElement>('meta[name="artflow-session"]')?.content ?? ''},
+        body:JSON.stringify(command),
+      });
+      const data=res.headers.get('content-type')?.includes('application/json')?await res.json():{error:await res.text()};
+      if(!res.ok)throw Error(data.error ?? 'Could not run this node');
+      return data;
+    };
+    const selected=()=>!this.snapshot && sameNode(target,this.selectedPipeline,this.selectedNodeId??'');
+    this.pendingRun=target;
+    this.runMessage='';
+    try {
+      const run=await submitRun(send,target,mode,paid?{model:String(node.params.model),prompt:prompt!}:undefined);
+      if(selected())this.runMessage=run.status==='succeeded'?'Run complete':run.nodes[node.id]?.error??run.status;
+    }catch(error){
+      if(selected())this.runMessage=String(error);
+    }finally{
+      this.pendingRun=null;
+      await this.loadAll();
+    }
+  }
+
+  private renderRun(node:ResolvedNode) {
+    if(this.isHistoricalRun()||this.dirty)return nothing;
+    const paid=node.execution_class==='provider';
+    const running=Array.from(this.runningNodes.values()).includes(node.id);
+    const waiting=sameNode(this.pendingRun,this.selectedPipeline,node.id);
+    const disabled=!!this.pendingRun || running || (paid && (!this.project?.paid_enabled || this.promptFor(node)===undefined));
+    return html`
+      ${paid ? html`<p class="billing">${!this.project?.paid_enabled?'Launch with a Gemini key to enable paid runs.':
+        this.promptFor(node)===undefined?'Prompt unavailable. Check the connected text node.':'Each run sends one billable request to Google.'}</p>`:nothing}
+      <div class="actions">
+        <button class="primary" ?disabled=${disabled} @click=${()=>this.executeNode(node,'single')}>Run</button>
+        <button ?disabled=${disabled} @click=${()=>this.executeNode(node,'with_dependencies')}>Run with all dependencies</button>
       </div>
-      <pre class="node-content text">${pending.prompt}</pre>
-      ${pending.prep.matching_attempts.length ? html`<p>History already contains ${pending.prep.matching_attempts.length} attempts with these inputs.</p>` : nothing}
-      <div class="actions"><button @click=${()=>this.confirmation=null}>Cancel</button>
-        <button class="primary" @click=${()=>this.executeNode(node,pending.mode,true)}>Confirm paid run</button></div></div>`;
-    if (this.dirty) return nothing;
-    const disabled = this.busy || (paid && !this.project?.paid_enabled);
-    return html`<div class="actions">
-      <button class="primary" ?disabled=${disabled} @click=${()=>this.executeNode(node,'single')}>Run</button>
-      <button ?disabled=${disabled} @click=${()=>this.executeNode(node,'with_dependencies')}>Run with all dependencies</button>
-    </div>
-    ${paid ? html`<p>${this.project?.paid_enabled?'You will review the request before spending.':'Launch with a Gemini key to enable paid runs.'}</p>`:nothing}
-    ${this.busy || this.runMessage ? html`<p role="status">${this.busy?'Running...':this.runMessage}</p>`:nothing}`;
+      ${running || waiting || this.runMessage ? html`<p role="status">${running?'Running...':waiting?'Preparing...':this.runMessage}</p>`:nothing}`;
   }
 
   private dirty = false;
@@ -580,7 +575,7 @@ export class ArtflowApp extends LitElement {
     this.selectedNodeId=id;
     this.sidebarTab='inspector';
     this.runMessage='';
-    this.confirmation=null;
+
     this.previewScale='fit';
     this.versionId='';
     void this.updateComplete.then(()=>{
@@ -616,7 +611,7 @@ export class ArtflowApp extends LitElement {
         if(!(e.currentTarget as HTMLElement).isConnected)return;
         if(this.dirty!==e.detail.dirty){
           this.dirty=e.detail.dirty;
-          if(this.dirty){this.runMessage='';this.confirmation=null;}
+          if(this.dirty){this.runMessage='';}
           this.requestUpdate();
         }
         this.saving=e.detail.saving;
@@ -625,11 +620,12 @@ export class ArtflowApp extends LitElement {
       @saved=${()=>{
         this.resetDraft();
         this.runMessage='Saved and committed';
-        this.confirmation=null;
+
         void this.loadAll();
       }}
     ></source-editor>`);
-    return node.execution_class==='loader' ? editor : html`<details class="params" ><summary>Parameters</summary>${editor}</details>`;
+    if(node.execution_class==='loader')return editor;
+    return html`<details class="params"><summary>Parameters</summary>${editor}</details>`;
   }
 
   private async expandVersion(node:ResolvedNode, {run,record}:Version) {
@@ -742,7 +738,12 @@ export class ArtflowApp extends LitElement {
                     @click=${()=>this.previewBg=bg}></button>`)}
               </div>
             ` : nothing}
-        ${node.execution_class==='provider'?this.renderSource(node,pipe):nothing}
+        ${node.execution_class==='provider'?keyed(node.id,html`
+          <details class="params computed"><summary>Computed prompt</summary>
+            <pre class="node-content text">${this.promptFor(node)??'No recorded prompt'}</pre>
+          </details>
+          ${this.renderSource(node,pipe)}
+        `):nothing}
         ${this.renderRun(node)}
       </div>
 
@@ -874,6 +875,7 @@ export class ArtflowApp extends LitElement {
                   .value=${this.selectedPipeline}
                   @change=${(e: Event) => {
                     if(!this.canLeave()){(e.target as HTMLSelectElement).value=this.selectedPipeline;return;}
+                    this.runningNodes=new Map();this.runMessage='';
                     this.selectedPipeline = (e.target as HTMLSelectElement).value;
                     const match = this.runs.find((r) => r.pipeline_id === this.selectedPipeline);
                     this.activeRunId = match?.run_id ?? null;

@@ -25,7 +25,7 @@ button.primary {background:var(--accent);color:#0b2721;border-color:transparent;
 button.primary:not(:disabled):hover {background:#aaf3d7}
 :focus-visible {outline:2px solid var(--accent);outline-offset:2px}
 .app {height:100dvh;display:grid;grid-template-rows:55px minmax(0,1fr)}
-.topbar,.panel-top,.actions,.run-item-row,.preview-controls,.canvas-hud,.brand,.source-links,.prep-thumbs {
+.topbar,.panel-top,.actions,.run-item-row,.preview-controls,.canvas-hud,.brand,.source-links {
   display:flex;align-items:center;gap:8px;
 }
 .topbar {background:#171a20;border-bottom:1px solid #ffffff0c;padding:0 17px;gap:6px}
@@ -99,9 +99,8 @@ p {color:var(--muted);font-size:13px}
 .actions,.source-links {flex-wrap:wrap;margin-top:16px}
 .actions button {flex:1;height:36px}
 .actions button.primary {flex:.5}
-.confirm {padding:12px;border:1px solid #976541;border-radius:10px}
-.prep-thumbs {flex-wrap:wrap}
-.prep-thumbs img {width:16%;aspect-ratio:1;object-fit:contain}
+.billing{font-size:12px;color:#e4bf8f;margin:16px 0 -6px}
+.computed .node-content{max-height:38vh;overflow:auto;padding:12px;background:#11151b;border-radius:8px}
 .preview-box {display:flex;overflow:auto;max-height:36dvh;min-height:110px;border-radius:12px}
 .preview-box img {margin:auto;display:block;flex:none}
 .bg-checker {background:repeating-conic-gradient(#252b34 0 25%,#20252d 0 50%) 50% /24px 24px}

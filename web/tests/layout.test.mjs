@@ -86,3 +86,26 @@ test('A revised prompt keeps the last paid image visible until a matching image 
   assert.ok(!refreshed.stale.has('paint'));
   assert.equal(refreshed.previews.paint.preview_png_sha256,'new');
 });
+
+import {sameNode,submitRun} from '../src/execution.ts';
+import {createHash} from 'node:crypto';
+test('A paid click uses the frozen receipt once and scopes activity to its own node',async()=>{
+  const target={pipeline_id:'test',node_id:'paint'};
+  const paid={model:'demo',prompt:'A still life'};
+  const preparation={...target,model:paid.model,prompt_sha256:createHash('sha256').update(paid.prompt).digest('hex'),
+    prep_id:'receipt',request_digest:'digest'};
+  const calls=[];
+  const send=async c=>{
+    calls.push(c);
+    return c.prep_id?{run:'complete'}:{preparation};
+  };
+  assert.ok(!sameNode(target,'test','source'));
+  assert.ok(!sameNode(target,'other','paint'));
+  assert.equal(await submitRun(send,target,'with_dependencies',paid),'complete');
+  assert.deepEqual(calls,[{...target,mode:'with_dependencies'},
+    {...target,mode:'single',prep_id:'receipt',request_digest:'digest'}]);
+  for (const mismatch of [{...paid,prompt:'different'},{...paid,model:'different'},undefined]) {
+    await assert.rejects(submitRun(send,target,'single',mismatch));
+  }
+  assert.equal(calls.filter(c=>c.prep_id).length,1);
+});
