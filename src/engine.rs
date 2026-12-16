@@ -1,0 +1,1431 @@
+use crate::error::{ArtflowError, Result};
+use crate::graph::{
+  ExecutionClass, LoadedProject, NodeContext, NodeRegistry, ResolvedNode,
+  parse_target_selector,
+};
+use crate::lockfile::{
+  PinnedEntry, load_lockfile, read_verified_original, save_lockfile,
+};
+use crate::nodes::image_ops::{ImageDiffResult, compute_image_diff};
+use crate::nodes::loaders::execute_loader;
+use crate::provider::{
+  DEFAULT_HOURLY_CALL_LIMIT, FrozenProviderRequest, GenerateOptions, ProviderAdapter,
+  dispatch_prepared_request, freeze_provider_request,
+};
+use crate::store::{
+  AttemptOutcome, AttemptRecord, CachedWorkEntry, DirtyFileDiff, GitProvenance, NodeRunRecord,
+  NodeStatus, PrepRecord, RunRecord, Store,
+};
+use crate::value::{
+  ImageData, StoredValueMeta, Value, canonical_json_bytes, sha256_hex,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::Instant;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanNodeItem {
+  pub node_id: String,
+  pub uses: String,
+  pub execution_class: ExecutionClass,
+  pub action: String,
+  pub work_key: Option<String>,
+  pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanReport {
+  pub project_id: String,
+  pub pipeline_id: String,
+  pub target: String,
+  pub provenance: GitProvenance,
+  pub nodes: Vec<PlanNodeItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunDiffReport {
+  pub run_a: String,
+  pub run_b: String,
+  pub pipeline_id: String,
+  pub target: String,
+  pub changed_nodes: Vec<String>,
+  pub image_diff_metrics: Option<serde_json::Value>,
+  pub diff_sheet_path: Option<String>,
+}
+
+fn clean_display_path(p: &Path) -> String {
+  let s = p.to_string_lossy().replace('\\', "/");
+  s.strip_prefix("//?/").unwrap_or(&s).to_string()
+}
+
+/// Captures Git worktree, branch, commit, dirty file diffs, and NODE CODE CHANGED detection.
+pub fn collect_git_provenance(repo_root: &Path) -> GitProvenance {
+  let run_git = |args: &[&str]| -> Option<String> {
+    let out = Command::new("git")
+      .arg("-C")
+      .arg(repo_root)
+      .args(args)
+      .output()
+      .ok()?;
+    if out.status.success() {
+      Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+      None
+    }
+  };
+
+  let branch = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "detached".into());
+  let commit = run_git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "uncommitted".into());
+  let porcelain = run_git(&["status", "--porcelain"]).unwrap_or_default();
+
+  let mut dirty_files = Vec::new();
+  let mut node_code_changed = false;
+
+  for line in porcelain.lines() {
+    if line.len() < 4 {
+      continue;
+    }
+    let status = line[..2].trim().to_string();
+    let rel_path = line[3..].trim().trim_matches('"').replace('\\', "/");
+    if rel_path.starts_with(".artflow/") {
+      continue;
+    }
+    if rel_path.starts_with("pipelines/nodes/")
+      || rel_path.starts_with("pipelines/cli/")
+      || rel_path.starts_with("artflow/src/")
+    {
+      node_code_changed = true;
+    }
+    let diff_excerpt = if rel_path.ends_with(".yml")
+      || rel_path.ends_with(".yaml")
+      || rel_path.ends_with(".txt")
+      || rel_path.ends_with(".md")
+    {
+      run_git(&["diff", "--unified=1", "--", &rel_path])
+        .unwrap_or_default()
+        .lines()
+        .take(24)
+        .collect::<Vec<_>>()
+        .join("\n")
+    } else {
+      String::new()
+    };
+    dirty_files.push(DirtyFileDiff {
+      path: rel_path,
+      status,
+      diff_excerpt,
+    });
+  }
+
+  GitProvenance {
+    worktree: clean_display_path(repo_root),
+    branch,
+    commit,
+    dirty: !dirty_files.is_empty(),
+    node_code_changed,
+    dirty_files,
+  }
+}
+
+/// Stable SHA-256 of the running executable, used ONLY for local disposable work keys
+/// so recompiling Rust node code invalidates stale local caches automatically while repeated
+/// builds with the same binary (even on a dirty worktree) hit cache cleanly.
+/// Never included in paid provider request digests or `artflow.lock`.
+fn current_exe_fingerprint() -> &'static str {
+  static FP: OnceLock<String> = OnceLock::new();
+  FP.get_or_init(|| {
+    std::env::current_exe()
+      .ok()
+      .and_then(|p| fs::read(p).ok())
+      .map(|bytes| sha256_hex(&bytes))
+      .unwrap_or_else(|| "unknown-exe".into())
+  })
+}
+
+fn compute_local_work_key(
+  node: &ResolvedNode,
+  input_digests: &BTreeMap<String, Vec<String>>,
+  loader_digest: Option<&str>,
+) -> Result<String> {
+  let code_fp = if node.execution_class == ExecutionClass::Local {
+    Some(current_exe_fingerprint())
+  } else {
+    None
+  };
+  let obj = json!({
+    "uses": node.uses,
+    "code_fp": code_fp,
+    "params": node.params,
+    "inputs": input_digests,
+    "loader_digest": loader_digest,
+  });
+  Ok(sha256_hex(&canonical_json_bytes(&obj)?))
+}
+
+fn primary_preview_png(outputs: &BTreeMap<String, StoredValueMeta>) -> Option<String> {
+  for preferred in ["rgba", "sheet", "sprite", "image"] {
+    if let Some(StoredValueMeta::Image { png_sha256, .. }) = outputs.get(preferred) {
+      return Some(png_sha256.clone());
+    }
+  }
+  for meta in outputs.values() {
+    if let StoredValueMeta::Image { png_sha256, .. } = meta {
+      return Some(png_sha256.clone());
+    }
+  }
+  None
+}
+
+fn diff_reasons_against_previous(
+  node: &ResolvedNode,
+  work_key: &str,
+  prev_run: Option<&RunRecord>,
+  changed_upstream: &[String],
+  node_code_changed: bool,
+) -> Vec<String> {
+  let mut reasons = Vec::new();
+  if node_code_changed && node.execution_class == ExecutionClass::Local {
+    reasons.push("NODE CODE CHANGED".into());
+  }
+  let Some(prev) = prev_run.and_then(|r| r.nodes.get(&node.id)) else {
+    reasons.push("new".into());
+    return reasons;
+  };
+  if prev.work_key == work_key {
+    if reasons.is_empty() {
+      reasons.push("unchanged".into());
+    }
+    return reasons;
+  }
+  if let Some(disp) = &node.display_file {
+    reasons.push(format!("changed: {disp}"));
+  }
+  if let Some(prev_node) = prev_run.and_then(|r| r.graph.nodes.get(&node.id)) {
+    for (k, v) in &node.params {
+      if prev_node.params.get(k) != Some(v) {
+        reasons.push(format!("changed param: {k}"));
+      }
+    }
+  }
+  for up in changed_upstream {
+    reasons.push(format!("upstream changed: {up}"));
+  }
+  if reasons.is_empty() {
+    reasons.push("changed".into());
+  }
+  reasons
+}
+
+/// Computes a pure offline dry-run plan for `<pipeline>:<target>` without running heavy nodes or network calls.
+pub fn plan_target(
+  project: &LoadedProject,
+  store: &Store,
+  selector: &str,
+) -> Result<PlanReport> {
+  let (pipeline_id, target_name) = parse_target_selector(selector)?;
+  let pipeline = project
+    .pipelines
+    .get(pipeline_id)
+    .ok_or_else(|| ArtflowError::Other(format!("Pipeline `{pipeline_id}` not found")))?;
+  let (_, ordered) = pipeline.ancestors_for_target(target_name)?;
+  let provenance = collect_git_provenance(&project.repo_root);
+  let prev_run = store.latest_run(pipeline_id, Some(target_name))?;
+  let lock = load_lockfile(pipeline)?;
+
+  let mut items = Vec::with_capacity(ordered.len());
+  let mut known_digests: BTreeMap<(String, String), String> = BTreeMap::new();
+  let mut dirty_nodes: BTreeSet<String> = BTreeSet::new();
+
+  for node_id in &ordered {
+    let node = &pipeline.nodes[node_id];
+    let changed_up: Vec<String> = node
+      .bindings
+      .values()
+      .flatten()
+      .filter(|r| dirty_nodes.contains(&r.node))
+      .map(|r| r.node.clone())
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .collect();
+
+    match node.execution_class {
+      ExecutionClass::Loader => {
+        let (out, loader_digest) = execute_loader(node)?;
+        let wk = compute_local_work_key(node, &BTreeMap::new(), Some(&loader_digest))?;
+        let cached = store.get_work(&wk)?.is_some();
+        let reasons = diff_reasons_against_previous(
+          node,
+          &wk,
+          prev_run.as_ref(),
+          &changed_up,
+          false,
+        );
+        if !cached || prev_run.as_ref().and_then(|r| r.nodes.get(node_id)).is_some_and(|p| p.work_key != wk) {
+          dirty_nodes.insert(node_id.clone());
+        }
+        for (sock, val) in out.values {
+          let stored = store.store_value(&val)?;
+          known_digests.insert((node_id.clone(), sock), stored.content_digest()?);
+        }
+        items.push(PlanNodeItem {
+          node_id: node_id.clone(),
+          uses: node.uses.clone(),
+          execution_class: node.execution_class,
+          action: if cached { "cached" } else { "load" }.into(),
+          work_key: Some(wk),
+          reasons,
+        });
+      }
+      ExecutionClass::Local => {
+        let mut input_digests = BTreeMap::new();
+        let mut all_known = true;
+        for (sock, refs) in &node.bindings {
+          let mut digs = Vec::with_capacity(refs.len());
+          for r in refs {
+            if let Some(d) = known_digests.get(&(r.node.clone(), r.socket.clone())) {
+              digs.push(d.clone());
+            } else {
+              all_known = false;
+            }
+          }
+          input_digests.insert(sock.clone(), digs);
+        }
+        if all_known {
+          let wk = compute_local_work_key(node, &input_digests, None)?;
+          if let Some(entry) = store.get_work(&wk)? {
+            for (sock, meta) in &entry.outputs {
+              known_digests.insert((node_id.clone(), sock.clone()), meta.content_digest()?);
+            }
+            let reasons = diff_reasons_against_previous(
+              node,
+              &wk,
+              prev_run.as_ref(),
+              &changed_up,
+              provenance.node_code_changed,
+            );
+            items.push(PlanNodeItem {
+              node_id: node_id.clone(),
+              uses: node.uses.clone(),
+              execution_class: node.execution_class,
+              action: "cached".into(),
+              work_key: Some(wk),
+              reasons,
+            });
+          } else {
+            dirty_nodes.insert(node_id.clone());
+            let reasons = diff_reasons_against_previous(
+              node,
+              &wk,
+              prev_run.as_ref(),
+              &changed_up,
+              provenance.node_code_changed,
+            );
+            items.push(PlanNodeItem {
+              node_id: node_id.clone(),
+              uses: node.uses.clone(),
+              execution_class: node.execution_class,
+              action: "build".into(),
+              work_key: Some(wk),
+              reasons,
+            });
+          }
+        } else {
+          dirty_nodes.insert(node_id.clone());
+          let mut reasons: Vec<String> = changed_up
+            .iter()
+            .map(|u| format!("upstream pending: {u}"))
+            .collect();
+          if provenance.node_code_changed {
+            reasons.push("NODE CODE CHANGED".into());
+          }
+          items.push(PlanNodeItem {
+            node_id: node_id.clone(),
+            uses: node.uses.clone(),
+            execution_class: node.execution_class,
+            action: "build".into(),
+            work_key: None,
+            reasons,
+          });
+        }
+      }
+      ExecutionClass::Provider => {
+        let pinned = lock.pins.values().any(|p| p.node == *node_id);
+        let action = if pinned {
+          "pinned_replay_or_check"
+        } else {
+          "blocked_paid_required"
+        };
+        dirty_nodes.insert(node_id.clone());
+        items.push(PlanNodeItem {
+          node_id: node_id.clone(),
+          uses: node.uses.clone(),
+          execution_class: node.execution_class,
+          action: action.into(),
+          work_key: None,
+          reasons: vec![if pinned {
+            "pinned in artflow.lock (replayed offline if upstream matches)".into()
+          } else {
+            "unpinned paid node (use `artflow prepare` to inspect request)".into()
+          }],
+        });
+      }
+    }
+  }
+
+  Ok(PlanReport {
+    project_id: project.manifest.project_id.clone(),
+    pipeline_id: pipeline_id.to_string(),
+    target: target_name.to_string(),
+    provenance,
+    nodes: items,
+  })
+}
+
+pub struct BuildOptions {
+  pub no_cache: bool,
+  pub materialize: bool,
+}
+
+impl Default for BuildOptions {
+  fn default() -> Self {
+    Self {
+      no_cache: false,
+      materialize: true,
+    }
+  }
+}
+
+/// Runs local nodes for `<pipeline>:<target>` offline (never sends any paid network request).
+/// Provider nodes replay from `artflow.lock` when their exact upstream request digest matches,
+/// or enter a useful `Blocked` state pointing to `artflow prepare`.
+pub fn build_target(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+  selector: &str,
+  opts: &BuildOptions,
+) -> Result<(RunRecord, BTreeMap<(String, String), Value>)> {
+  let (pipeline_id, target_name) = parse_target_selector(selector)?;
+  let pipeline = project
+    .pipelines
+    .get(pipeline_id)
+    .ok_or_else(|| ArtflowError::Other(format!("Pipeline `{pipeline_id}` not found")))?;
+  let (target_ref, ordered) = pipeline.ancestors_for_target(target_name)?;
+  let provenance = collect_git_provenance(&project.repo_root);
+  let prev_run = store.latest_run(pipeline_id, Some(target_name))?;
+  let lock = load_lockfile(pipeline)?;
+
+  let run_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..12]);
+  let started_at = Utc::now();
+
+  let _ = store.append_event(
+    "run_started",
+    pipeline_id,
+    Some(&run_id),
+    None,
+    json!({
+      "target": target_name,
+      "branch": provenance.branch,
+      "commit": provenance.commit,
+      "dirty": provenance.dirty,
+      "node_code_changed": provenance.node_code_changed,
+    }),
+  );
+
+  let mut live_values: BTreeMap<(String, String), Value> = BTreeMap::new();
+  let mut live_metas: BTreeMap<(String, String), StoredValueMeta> = BTreeMap::new();
+  let mut node_records: BTreeMap<String, NodeRunRecord> = BTreeMap::new();
+  let mut changed_nodes: BTreeSet<String> = BTreeSet::new();
+  let mut failed_or_blocked = false;
+  let mut overall_status = "succeeded".to_string();
+
+  for node_id in &ordered {
+    let node = &pipeline.nodes[node_id];
+    let t0 = Instant::now();
+
+    // Check if any direct upstream failed or was blocked.
+    let blocked_by: Vec<String> = node
+      .bindings
+      .values()
+      .flatten()
+      .filter(|r| {
+        node_records
+          .get(&r.node)
+          .is_some_and(|rec| matches!(rec.status, NodeStatus::Failed | NodeStatus::Blocked))
+      })
+      .map(|r| r.node.clone())
+      .collect();
+
+    if !blocked_by.is_empty() {
+      failed_or_blocked = true;
+      overall_status = "blocked".into();
+      let rec = NodeRunRecord {
+        node_id: node_id.clone(),
+        uses: node.uses.clone(),
+        status: NodeStatus::Blocked,
+        work_key: String::new(),
+        request_digest: None,
+        change_reasons: vec![format!("blocked by upstream: {}", blocked_by.join(", "))],
+        elapsed_ms: 0,
+        outputs: BTreeMap::new(),
+        preview_png_sha256: None,
+        metrics: BTreeMap::new(),
+        diagnostics: vec![],
+        error: None,
+      };
+      let _ = store.append_event(
+        "node_finished",
+        pipeline_id,
+        Some(&run_id),
+        Some(node_id),
+        json!({ "status": rec.status }),
+      );
+      node_records.insert(node_id.clone(), rec);
+      continue;
+    }
+
+    let _ = store.append_event(
+      "node_started",
+      pipeline_id,
+      Some(&run_id),
+      Some(node_id),
+      json!({ "uses": node.uses }),
+    );
+
+    let changed_up: Vec<String> = node
+      .bindings
+      .values()
+      .flatten()
+      .filter(|r| changed_nodes.contains(&r.node))
+      .map(|r| r.node.clone())
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .collect();
+
+    match node.execution_class {
+      ExecutionClass::Loader => match execute_loader(node) {
+        Ok((out, loader_digest)) => {
+          let wk = compute_local_work_key(node, &BTreeMap::new(), Some(&loader_digest))?;
+          let reasons =
+            diff_reasons_against_previous(node, &wk, prev_run.as_ref(), &changed_up, false);
+          let cached = !opts.no_cache && store.get_work(&wk)?.is_some();
+          let mut stored_outputs = BTreeMap::new();
+          for (sock, val) in out.values {
+            let meta = store.store_value(&val)?;
+            live_metas.insert((node_id.clone(), sock.clone()), meta.clone());
+            live_values.insert((node_id.clone(), sock.clone()), val);
+            stored_outputs.insert(sock, meta);
+          }
+          let preview = primary_preview_png(&stored_outputs);
+          let entry = CachedWorkEntry {
+            work_key: wk.clone(),
+            uses: node.uses.clone(),
+            created_at: Utc::now(),
+            outputs: stored_outputs.clone(),
+            preview_png_sha256: preview.clone(),
+            metrics: out.metrics.clone(),
+            diagnostics: out.diagnostics.clone(),
+          };
+          store.put_work(&entry)?;
+          if prev_run
+            .as_ref()
+            .and_then(|r| r.nodes.get(node_id))
+            .is_some_and(|p| p.work_key != wk)
+          {
+            changed_nodes.insert(node_id.clone());
+          }
+          let rec = NodeRunRecord {
+            node_id: node_id.clone(),
+            uses: node.uses.clone(),
+            status: if cached {
+              NodeStatus::Cached
+            } else {
+              NodeStatus::Succeeded
+            },
+            work_key: wk,
+            request_digest: None,
+            change_reasons: reasons,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            outputs: stored_outputs,
+            preview_png_sha256: preview.clone(),
+            metrics: out.metrics,
+            diagnostics: out.diagnostics,
+            error: None,
+          };
+          let _ = store.append_event(
+            "node_finished",
+            pipeline_id,
+            Some(&run_id),
+            Some(node_id),
+            json!({
+              "status": rec.status,
+              "elapsed_ms": rec.elapsed_ms,
+              "preview_png_sha256": preview,
+            }),
+          );
+          node_records.insert(node_id.clone(), rec);
+        }
+        Err(err) => {
+          failed_or_blocked = true;
+          overall_status = "failed".into();
+          let rec = NodeRunRecord {
+            node_id: node_id.clone(),
+            uses: node.uses.clone(),
+            status: NodeStatus::Failed,
+            work_key: String::new(),
+            request_digest: None,
+            change_reasons: vec!["loader error".into()],
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            outputs: BTreeMap::new(),
+            preview_png_sha256: None,
+            metrics: BTreeMap::new(),
+            diagnostics: vec![],
+            error: Some(err.to_string()),
+          };
+          let _ = store.append_event(
+            "node_finished",
+            pipeline_id,
+            Some(&run_id),
+            Some(node_id),
+            json!({ "status": rec.status, "error": rec.error }),
+          );
+          node_records.insert(node_id.clone(), rec);
+        }
+      },
+      ExecutionClass::Local => {
+        let mut input_digests = BTreeMap::new();
+        let mut resolved_inputs = BTreeMap::new();
+        for (sock, refs) in &node.bindings {
+          let sock_spec = node
+            .inputs
+            .iter()
+            .find(|s| &s.name == sock)
+            .expect("validated socket");
+          let mut digs = Vec::with_capacity(refs.len());
+          let mut vals = Vec::with_capacity(refs.len());
+          for r in refs {
+            let meta = &live_metas[&(r.node.clone(), r.socket.clone())];
+            digs.push(meta.content_digest()?);
+            vals.push(live_values[&(r.node.clone(), r.socket.clone())].clone());
+          }
+          input_digests.insert(sock.clone(), digs);
+          let val = if matches!(sock_spec.value_type, crate::value::ValueType::List(_))
+            && (refs.len() != 1 || !matches!(vals.first(), Some(Value::List(_))))
+          {
+            Value::List(vals)
+          } else {
+            vals.into_iter().next().unwrap()
+          };
+          resolved_inputs.insert(sock.clone(), val);
+        }
+
+        let wk = compute_local_work_key(node, &input_digests, None)?;
+        let reasons = diff_reasons_against_previous(
+          node,
+          &wk,
+          prev_run.as_ref(),
+          &changed_up,
+          provenance.node_code_changed,
+        );
+
+        let cached_entry = if !opts.no_cache {
+          store.get_work(&wk)?
+        } else {
+          None
+        };
+
+        if let Some(entry) = cached_entry {
+          for (sock, meta) in &entry.outputs {
+            let val = store.load_value(meta)?;
+            live_metas.insert((node_id.clone(), sock.clone()), meta.clone());
+            live_values.insert((node_id.clone(), sock.clone()), val);
+          }
+          let rec = NodeRunRecord {
+            node_id: node_id.clone(),
+            uses: node.uses.clone(),
+            status: NodeStatus::Cached,
+            work_key: wk,
+            request_digest: None,
+            change_reasons: reasons,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            outputs: entry.outputs,
+            preview_png_sha256: entry.preview_png_sha256.clone(),
+            metrics: entry.metrics,
+            diagnostics: entry.diagnostics,
+            error: None,
+          };
+          let _ = store.append_event(
+            "node_finished",
+            pipeline_id,
+            Some(&run_id),
+            Some(node_id),
+            json!({
+              "status": rec.status,
+              "elapsed_ms": rec.elapsed_ms,
+              "preview_png_sha256": rec.preview_png_sha256,
+            }),
+          );
+          node_records.insert(node_id.clone(), rec);
+        } else {
+          let local_impl = registry.local_node(&node.uses).ok_or_else(|| {
+            ArtflowError::Other(format!("Missing local node implementation `{}`", node.uses))
+          })?;
+          let ctx = NodeContext {
+            node_id,
+            inputs: &resolved_inputs,
+            params: &node.params,
+          };
+          match local_impl.execute(&ctx) {
+            Ok(out) => {
+              let mut stored_outputs = BTreeMap::new();
+              for (sock, val) in out.values {
+                let meta = store.store_value(&val)?;
+                live_metas.insert((node_id.clone(), sock.clone()), meta.clone());
+                live_values.insert((node_id.clone(), sock.clone()), val);
+                stored_outputs.insert(sock, meta);
+              }
+              let preview = primary_preview_png(&stored_outputs);
+              let entry = CachedWorkEntry {
+                work_key: wk.clone(),
+                uses: node.uses.clone(),
+                created_at: Utc::now(),
+                outputs: stored_outputs.clone(),
+                preview_png_sha256: preview.clone(),
+                metrics: out.metrics.clone(),
+                diagnostics: out.diagnostics.clone(),
+              };
+              store.put_work(&entry)?;
+              changed_nodes.insert(node_id.clone());
+              let rec = NodeRunRecord {
+                node_id: node_id.clone(),
+                uses: node.uses.clone(),
+                status: NodeStatus::Succeeded,
+                work_key: wk,
+                request_digest: None,
+                change_reasons: reasons,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                outputs: stored_outputs,
+                preview_png_sha256: preview.clone(),
+                metrics: out.metrics,
+                diagnostics: out.diagnostics,
+                error: None,
+              };
+              let _ = store.append_event(
+                "node_finished",
+                pipeline_id,
+                Some(&run_id),
+                Some(node_id),
+                json!({
+                  "status": rec.status,
+                  "elapsed_ms": rec.elapsed_ms,
+                  "preview_png_sha256": preview,
+                }),
+              );
+              node_records.insert(node_id.clone(), rec);
+            }
+            Err(err) => {
+              failed_or_blocked = true;
+              overall_status = "failed".into();
+              let rec = NodeRunRecord {
+                node_id: node_id.clone(),
+                uses: node.uses.clone(),
+                status: NodeStatus::Failed,
+                work_key: wk,
+                request_digest: None,
+                change_reasons: reasons,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                outputs: BTreeMap::new(),
+                preview_png_sha256: None,
+                metrics: BTreeMap::new(),
+                diagnostics: vec![],
+                error: Some(err.to_string()),
+              };
+              let _ = store.append_event(
+                "node_finished",
+                pipeline_id,
+                Some(&run_id),
+                Some(node_id),
+                json!({ "status": rec.status, "error": rec.error }),
+              );
+              node_records.insert(node_id.clone(), rec);
+            }
+          }
+        }
+      }
+      ExecutionClass::Provider => {
+        let frozen = freeze_provider_from_live(node, &live_values)?;
+        // Check if a lockfile pin matches this exact node AND exact upstream request digest.
+        let matching_pin = lock
+          .pins
+          .values()
+          .find(|p| p.node == *node_id && p.request_digest == frozen.request_digest);
+
+        if let Some(pin) = matching_pin {
+          let png_bytes = read_verified_original(pipeline, pin)?;
+          let img = ImageData::decode_png(&png_bytes)?;
+          let blob_sha = store.put_blob(&png_bytes)?;
+          let meta = StoredValueMeta::Image {
+            png_sha256: blob_sha.clone(),
+            width: img.width,
+            height: img.height,
+            color_space: img.color_space,
+            alpha: img.alpha,
+          };
+          live_values.insert((node_id.clone(), "rgba".into()), Value::Image(img));
+          live_metas.insert((node_id.clone(), "rgba".into()), meta.clone());
+          let mut outputs = BTreeMap::new();
+          outputs.insert("rgba".into(), meta);
+          let mut metrics = BTreeMap::new();
+          metrics.insert("pinned_attempt".into(), json!(pin.attempt_id));
+          metrics.insert("original_file".into(), json!(pin.original_file));
+          let rec = NodeRunRecord {
+            node_id: node_id.clone(),
+            uses: node.uses.clone(),
+            status: NodeStatus::PinnedReplay,
+            work_key: frozen.request_digest.clone(),
+            request_digest: Some(frozen.request_digest),
+            change_reasons: vec![format!("replayed pin {}", pin.attempt_id)],
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            outputs,
+            preview_png_sha256: Some(blob_sha.clone()),
+            metrics,
+            diagnostics: vec![],
+            error: None,
+          };
+          let _ = store.append_event(
+            "node_finished",
+            pipeline_id,
+            Some(&run_id),
+            Some(node_id),
+            json!({ "status": rec.status, "preview_png_sha256": blob_sha }),
+          );
+          node_records.insert(node_id.clone(), rec);
+        } else {
+          // Never send a paid request during `build`. Report a clear blocked state.
+          failed_or_blocked = true;
+          overall_status = "blocked".into();
+          let existing = store.attempts_matching_request(&frozen.request_digest)?;
+          let hint = if existing.is_empty() {
+            format!(
+              "No pinned result for request `{}`. Run `artflow prepare {}:{}` to review inputs.",
+              &frozen.request_digest[..12],
+              pipeline_id,
+              target_name
+            )
+          } else {
+            format!(
+              "Unpinned paid node, but {} matching archived attempt(s) exist (latest: `{}`). Inspect or run `artflow pin {}:{} --attempt {}`.",
+              existing.len(),
+              existing[0].attempt_id,
+              pipeline_id,
+              target_name,
+              existing[0].attempt_id
+            )
+          };
+          let mut metrics = BTreeMap::new();
+          metrics.insert("matching_archived_attempts".into(), json!(existing.len()));
+          metrics.insert("input_image_count".into(), json!(frozen.input_image_sha256s.len()));
+          let rec = NodeRunRecord {
+            node_id: node_id.clone(),
+            uses: node.uses.clone(),
+            status: NodeStatus::Blocked,
+            work_key: frozen.request_digest.clone(),
+            request_digest: Some(frozen.request_digest),
+            change_reasons: vec!["awaiting pinned paid output".into()],
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            outputs: BTreeMap::new(),
+            preview_png_sha256: None,
+            metrics,
+            diagnostics: vec![crate::graph::Diagnostic {
+              severity: "warning".into(),
+              code: "PAID_UNPINNED".into(),
+              message: hint,
+            }],
+            error: None,
+          };
+          let _ = store.append_event(
+            "node_finished",
+            pipeline_id,
+            Some(&run_id),
+            Some(node_id),
+            json!({ "status": rec.status }),
+          );
+          node_records.insert(node_id.clone(), rec);
+        }
+      }
+    }
+  }
+
+  let target_output = live_metas
+    .get(&(target_ref.node.clone(), target_ref.socket.clone()))
+    .cloned();
+
+  // Materialize preview PNG into gitignored `<worktree>/.artflow/out/` for AI/human direct inspection.
+  let mut materialized_outputs = BTreeMap::new();
+  if opts.materialize && !failed_or_blocked {
+    if let Some(StoredValueMeta::Image { png_sha256, .. }) = &target_output {
+      let safe_target = target_name.replace([':', '/', '\\', '.'], "_");
+      let out_dir = project.repo_root.join(".artflow").join("out");
+      fs::create_dir_all(&out_dir).map_err(|e| ArtflowError::io(&out_dir, e))?;
+      let out_path = out_dir.join(format!("{pipeline_id}_{safe_target}.png"));
+      let png_bytes = store.get_blob(png_sha256)?;
+      Store::write_atomic(&out_path, &png_bytes, false)?;
+      materialized_outputs.insert(
+        selector.to_string(),
+        clean_display_path(&out_path),
+      );
+    }
+  }
+
+  let run = RunRecord {
+    run_id: run_id.clone(),
+    project_id: project.manifest.project_id.clone(),
+    pipeline_id: pipeline_id.to_string(),
+    target: target_name.to_string(),
+    started_at,
+    finished_at: Utc::now(),
+    status: overall_status,
+    provenance,
+    graph: pipeline.clone(),
+    nodes: node_records,
+    target_output,
+    materialized_outputs,
+  };
+  store.save_run(&run)?;
+  let _ = store.append_event(
+    "run_finished",
+    pipeline_id,
+    Some(&run_id),
+    None,
+    json!({
+      "status": run.status,
+      "target": target_name,
+      "materialized_outputs": run.materialized_outputs,
+    }),
+  );
+
+  Ok((run, live_values))
+}
+
+fn freeze_provider_from_live(
+  node: &ResolvedNode,
+  live_values: &BTreeMap<(String, String), Value>,
+) -> Result<FrozenProviderRequest> {
+  let prompt_ref = node
+    .bindings
+    .get("prompt")
+    .and_then(|v| v.first())
+    .ok_or_else(|| ArtflowError::Other(format!("Provider node `{}` missing `prompt` binding", node.id)))?;
+  let prompt_text = live_values
+    .get(&(prompt_ref.node.clone(), prompt_ref.socket.clone()))
+    .ok_or_else(|| ArtflowError::Other("Missing evaluated prompt value".into()))?
+    .as_text()?
+    .to_string();
+
+  let img_refs = node
+    .bindings
+    .get("images")
+    .ok_or_else(|| ArtflowError::Other(format!("Provider node `{}` missing `images` binding", node.id)))?;
+  let mut images = Vec::with_capacity(img_refs.len());
+  for r in img_refs {
+    match live_values.get(&(r.node.clone(), r.socket.clone())) {
+      Some(Value::Image(img)) => images.push(img.clone()),
+      Some(Value::List(items)) => {
+        for item in items {
+          images.push(item.as_image()?.clone());
+        }
+      }
+      _ => {
+        return Err(ArtflowError::Other(format!(
+          "Missing evaluated image `{}.{}` for provider node `{}`",
+          r.node, r.socket, node.id
+        )));
+      }
+    }
+  }
+  freeze_provider_request(node, prompt_text, &images)
+}
+
+/// Runs local dependencies of a provider target, freezes the exact payload, saves a preparation,
+/// and emits a `prep_created` event so the UI shows a "Ready to generate" card. Zero network calls.
+pub fn prepare_paid_target(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+  selector: &str,
+) -> Result<(PrepRecord, FrozenProviderRequest)> {
+  let (pipeline_id, target_name) = parse_target_selector(selector)?;
+  let pipeline = project
+    .pipelines
+    .get(pipeline_id)
+    .ok_or_else(|| ArtflowError::Other(format!("Pipeline `{pipeline_id}` not found")))?;
+  let (target_ref, _) = pipeline.ancestors_for_target(target_name)?;
+  let target_node = &pipeline.nodes[&target_ref.node];
+  if target_node.execution_class != ExecutionClass::Provider {
+    return Err(ArtflowError::PaidBlocked(format!(
+      "Target `{selector}` resolves to local node `{}` ({}), not a paid provider node",
+      target_node.id, target_node.uses
+    )));
+  }
+
+  let (run, live_values) = build_target(
+    project,
+    registry,
+    store,
+    selector,
+    &BuildOptions {
+      no_cache: false,
+      materialize: false,
+    },
+  )?;
+
+  // Ensure all local ancestors succeeded.
+  for (id, rec) in &run.nodes {
+    if id != &target_node.id && rec.status == NodeStatus::Failed {
+      return Err(ArtflowError::Other(format!(
+        "Cannot prepare `{selector}`: upstream node `{id}` failed ({})",
+        rec.error.as_deref().unwrap_or("unknown error")
+      )));
+    }
+  }
+
+  let frozen = freeze_provider_from_live(target_node, &live_values)?;
+  // Store prompt and every input PNG in CAS so the UI can display thumbnails on the prep card.
+  let _ = store.put_blob(frozen.prompt_text.as_bytes())?;
+  for png in &frozen.input_pngs {
+    let _ = store.put_blob(png)?;
+  }
+
+  let matching_attempts: Vec<String> = store
+    .attempts_matching_request(&frozen.request_digest)?
+    .into_iter()
+    .map(|a| a.attempt_id)
+    .collect();
+
+  let raw_id = Uuid::new_v4().simple().to_string();
+  let prep_id = format!("prep-{}", &raw_id[..10]);
+  let confirm_code = raw_id[10..14].to_ascii_uppercase();
+  let prompt_preview: String = frozen.prompt_text.chars().take(240).collect();
+
+  let prep = PrepRecord {
+    prep_id: prep_id.clone(),
+    confirm_code,
+    project_id: project.manifest.project_id.clone(),
+    pipeline_id: pipeline_id.to_string(),
+    target: target_name.to_string(),
+    node_id: target_node.id.clone(),
+    created_at: Utc::now(),
+    worktree: run.provenance.worktree.clone(),
+    branch: run.provenance.branch.clone(),
+    commit: run.provenance.commit.clone(),
+    dirty: run.provenance.dirty,
+    provider: frozen.provider.clone(),
+    endpoint: frozen.endpoint.clone(),
+    model: frozen.model.clone(),
+    request_digest: frozen.request_digest.clone(),
+    prompt_sha256: frozen.prompt_sha256.clone(),
+    prompt_preview,
+    input_image_sha256s: frozen.input_image_sha256s.clone(),
+    params: frozen.params.clone(),
+    matching_attempts,
+    price_note: "Estimate unavailable offline; billed per Google Gemini image API pricing".into(),
+    run_id: run.run_id.clone(),
+  };
+
+  store.save_prep(&prep)?;
+  let _ = store.append_event(
+    "prep_created",
+    pipeline_id,
+    Some(&run.run_id),
+    Some(&target_node.id),
+    json!({
+      "prep_id": prep.prep_id,
+      "request_digest": prep.request_digest,
+      "input_image_sha256s": prep.input_image_sha256s,
+    }),
+  );
+
+  Ok((prep, frozen))
+}
+
+/// Executes a single prepared paid generation with all guardrails enforced.
+pub fn generate_paid_target(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+  selector: &str,
+  opts: &GenerateOptions,
+  adapter: &dyn ProviderAdapter,
+) -> Result<AttemptRecord> {
+  let (pipeline_id, target_name) = parse_target_selector(selector)?;
+  let pipeline = project
+    .pipelines
+    .get(pipeline_id)
+    .ok_or_else(|| ArtflowError::Other(format!("Pipeline `{pipeline_id}` not found")))?;
+  let (target_ref, _) = pipeline.ancestors_for_target(target_name)?;
+  let target_node = &pipeline.nodes[&target_ref.node];
+  if target_node.execution_class != ExecutionClass::Provider {
+    return Err(ArtflowError::PaidBlocked(format!(
+      "Target `{selector}` is not a paid provider node"
+    )));
+  }
+
+  let (run, live_values) = build_target(
+    project,
+    registry,
+    store,
+    selector,
+    &BuildOptions {
+      no_cache: false,
+      materialize: false,
+    },
+  )?;
+  let frozen = freeze_provider_from_live(target_node, &live_values)?;
+  dispatch_prepared_request(
+    project,
+    store,
+    &frozen,
+    run.provenance,
+    &run.run_id,
+    opts,
+    adapter,
+  )
+}
+
+/// Pins a succeeded archived attempt into `pipelines/<name>/artflow.lock` and copies its
+/// original PNG into `pipelines/<name>/originals/<sha256>.png`.
+/// Requires clean committed inputs whose current upstream request digest matches the attempt.
+pub fn pin_attempt(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+  selector: &str,
+  attempt_id: &str,
+  require_clean_git: bool,
+) -> Result<PathBuf> {
+  let (pipeline_id, target_name) = parse_target_selector(selector)?;
+  let pipeline = project
+    .pipelines
+    .get(pipeline_id)
+    .ok_or_else(|| ArtflowError::Other(format!("Pipeline `{pipeline_id}` not found")))?;
+  let (target_ref, ordered) = pipeline.ancestors_for_target(target_name)?;
+  let target_node = &pipeline.nodes[&target_ref.node];
+
+  if require_clean_git {
+    let prov = collect_git_provenance(&project.repo_root);
+    let reachable_files: BTreeSet<String> = ordered
+      .iter()
+      .filter_map(|id| pipeline.nodes[id].display_file.clone())
+      .collect();
+    let pipe_rel = pipeline
+      .path
+      .strip_prefix(&project.repo_root)
+      .unwrap_or(&pipeline.path)
+      .to_string_lossy()
+      .replace('\\', "/");
+    for df in &prov.dirty_files {
+      if df.path == pipe_rel || reachable_files.contains(&df.path) || prov.node_code_changed {
+        return Err(ArtflowError::Verification(format!(
+          "Cannot pin `{selector}` while reachable inputs or node code have uncommitted changes (`{}`). Commit your recipe changes first.",
+          df.path
+        )));
+      }
+    }
+  }
+
+  let attempt = store
+    .find_attempt(attempt_id)?
+    .ok_or_else(|| ArtflowError::Other(format!("Attempt `{attempt_id}` not found")))?;
+  if attempt.outcome != AttemptOutcome::Succeeded {
+    return Err(ArtflowError::Verification(format!(
+      "Cannot pin attempt `{}` with outcome `{:?}` (must be succeeded)",
+      attempt.attempt_id, attempt.outcome
+    )));
+  }
+  let artifact_sha256 = attempt.output_png_sha256.clone().ok_or_else(|| {
+    ArtflowError::Verification(format!(
+      "Attempt `{}` has no archived output PNG",
+      attempt.attempt_id
+    ))
+  })?;
+
+  // Recompute current upstream request digest and verify exact match!
+  let (_, live_values) = build_target(
+    project,
+    registry,
+    store,
+    selector,
+    &BuildOptions {
+      no_cache: false,
+      materialize: false,
+    },
+  )?;
+  let frozen = freeze_provider_from_live(target_node, &live_values)?;
+  if frozen.request_digest != attempt.request_digest {
+    return Err(ArtflowError::Verification(format!(
+      "Attempt `{}` was built for request `{}` which does not match current graph request `{}`",
+      attempt.attempt_id, attempt.request_digest, frozen.request_digest
+    )));
+  }
+
+  let png_bytes = store.get_blob(&artifact_sha256)?;
+  let pipe_dir = pipeline.path.parent().unwrap_or_else(|| Path::new("."));
+  let orig_rel = format!("originals/{artifact_sha256}.png");
+  let orig_path = pipe_dir.join(&orig_rel);
+  Store::write_atomic(&orig_path, &png_bytes, true)?;
+
+  let mut lock = load_lockfile(pipeline)?;
+  lock.pins.insert(
+    target_name.to_string(),
+    PinnedEntry {
+      node: target_node.id.clone(),
+      request_digest: attempt.request_digest.clone(),
+      attempt_id: attempt.attempt_id.clone(),
+      artifact_sha256,
+      original_file: orig_rel,
+      provider: attempt.provider.clone(),
+      model: attempt.model.clone(),
+      provider_request_id: attempt.provider_request_id.clone(),
+    },
+  );
+  let lock_path = save_lockfile(pipeline, &lock)?;
+  let _ = store.append_event(
+    "pin_updated",
+    pipeline_id,
+    None,
+    Some(&target_node.id),
+    json!({
+      "target": target_name,
+      "attempt_id": attempt.attempt_id,
+    }),
+  );
+  Ok(lock_path)
+}
+
+/// Publishes a declared export destination from `artflow.yml` using offline deterministic execution.
+pub fn export_target(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+  selector: &str,
+  require_locked: bool,
+) -> Result<Vec<PathBuf>> {
+  let matching: Vec<(&String, &crate::graph::ExportSpec)> = project
+    .manifest
+    .exports
+    .iter()
+    .filter(|(_, spec)| spec.target == selector)
+    .collect();
+  if matching.is_empty() {
+    return Err(ArtflowError::Verification(format!(
+      "No export destination declared for target `{selector}` in {}",
+      project.manifest_path.display()
+    )));
+  }
+
+  let (run, _) = build_target(
+    project,
+    registry,
+    store,
+    selector,
+    &BuildOptions {
+      no_cache: false,
+      materialize: true,
+    },
+  )?;
+  if run.status != "succeeded" {
+    return Err(ArtflowError::Verification(format!(
+      "Cannot export `{selector}`: build status is `{}`",
+      run.status
+    )));
+  }
+  if require_locked && run.provenance.dirty {
+    return Err(ArtflowError::Verification(
+      "Cannot run `--locked` export on a dirty checkout; commit your changes first".into(),
+    ));
+  }
+
+  let png_bytes = match &run.target_output {
+    Some(StoredValueMeta::Image { png_sha256, .. }) => store.get_blob(png_sha256)?,
+    _ => {
+      return Err(ArtflowError::Verification(format!(
+        "Export target `{selector}` did not produce an image"
+      )));
+    }
+  };
+
+  let mut written = Vec::new();
+  for (dest_rel, _) in matching {
+    let dest = project.manifest_dir.join(dest_rel);
+    Store::write_atomic(&dest, &png_bytes, false)?;
+    written.push(dest);
+  }
+  Ok(written)
+}
+
+/// Mechanically verifies every declared export and every owned asset directory offline:
+/// 1. Rebuilds every declared export target offline from YAML + pinned originals.
+/// 2. Compares byte-exact SHA-256 against the file on disk.
+/// 3. Fails if any Artflow-owned directory contains an unexpected/unmanaged PNG.
+pub fn verify_locked_offline(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+) -> Result<Vec<String>> {
+  let mut verified = Vec::new();
+  let mut expected_owned_files: BTreeSet<PathBuf> = BTreeSet::new();
+
+  for (dest_rel, spec) in &project.manifest.exports {
+    let dest = crate::graph::normalize_lexical(&project.manifest_dir.join(dest_rel));
+    if !dest.is_file() {
+      return Err(ArtflowError::Verification(format!(
+        "Declared export `{dest_rel}` (target `{}`) is missing on disk",
+        spec.target
+      )));
+    }
+    let canon_dest = fs::canonicalize(&dest).map_err(|e| ArtflowError::io(&dest, e))?;
+    expected_owned_files.insert(canon_dest.clone());
+
+    let (run, _) = build_target(
+      project,
+      registry,
+      store,
+      &spec.target,
+      &BuildOptions {
+        no_cache: true,
+        materialize: false,
+      },
+    )?;
+    if run.status != "succeeded" {
+      return Err(ArtflowError::Verification(format!(
+        "Export target `{}` failed offline rebuild (status: `{}`)",
+        spec.target, run.status
+      )));
+    }
+    let expected_sha = match &run.target_output {
+      Some(StoredValueMeta::Image { png_sha256, .. }) => png_sha256.clone(),
+      _ => {
+        return Err(ArtflowError::Verification(format!(
+          "Export target `{}` did not produce an image",
+          spec.target
+        )));
+      }
+    };
+    let disk_bytes = fs::read(&canon_dest).map_err(|e| ArtflowError::io(&canon_dest, e))?;
+    let actual_sha = sha256_hex(&disk_bytes);
+    if actual_sha != expected_sha {
+      return Err(ArtflowError::Verification(format!(
+        "Owned asset `{dest_rel}` does not match pipeline `{}` (disk: {}, pipeline: {}). Hand-edits or off-pipeline scripts are forbidden.",
+        spec.target,
+        &actual_sha[..12],
+        &expected_sha[..12]
+      )));
+    }
+    verified.push(format!("{dest_rel} == {} ({})", spec.target, &actual_sha[..12]));
+  }
+
+  // Enforce strict ownership: no extra/unmanaged PNGs inside declared owned_dirs.
+  for dir_rel in &project.manifest.owned_dirs {
+    let dir = project.manifest_dir.join(dir_rel);
+    if !dir.is_dir() {
+      continue;
+    }
+    for entry in fs::read_dir(&dir).map_err(|e| ArtflowError::io(&dir, e))? {
+      let entry = entry.map_err(|e| ArtflowError::io(&dir, e))?;
+      let path = entry.path();
+      if path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
+        let canon = fs::canonicalize(&path).map_err(|e| ArtflowError::io(&path, e))?;
+        if !expected_owned_files.contains(&canon) {
+          return Err(ArtflowError::Verification(format!(
+            "Unmanaged PNG `{}` found inside Artflow-owned directory `{dir_rel}`. All assets in owned directories must be declared exports.",
+            path.display()
+          )));
+        }
+      }
+    }
+  }
+
+  Ok(verified)
+}
+
+/// Compares two recorded runs (changed nodes, image metrics, and optional side-by-side diff sheet PNG).
+pub fn diff_runs(
+  project: &LoadedProject,
+  store: &Store,
+  run_a_id: &str,
+  run_b_id: &str,
+  write_sheet: bool,
+) -> Result<(RunDiffReport, Option<ImageDiffResult>)> {
+  let run_a = store
+    .find_run(run_a_id)?
+    .ok_or_else(|| ArtflowError::Other(format!("Run `{run_a_id}` not found")))?;
+  let run_b = store
+    .find_run(run_b_id)?
+    .ok_or_else(|| ArtflowError::Other(format!("Run `{run_b_id}` not found")))?;
+
+  let mut all_node_ids: BTreeSet<&String> = BTreeSet::new();
+  all_node_ids.extend(run_a.nodes.keys());
+  all_node_ids.extend(run_b.nodes.keys());
+
+  let mut changed_nodes = Vec::new();
+  for id in all_node_ids {
+    let ka = run_a.nodes.get(id).map(|n| &n.work_key);
+    let kb = run_b.nodes.get(id).map(|n| &n.work_key);
+    if ka != kb {
+      changed_nodes.push(id.clone());
+    }
+  }
+
+  let mut img_diff_res = None;
+  let mut image_diff_metrics = None;
+  let mut diff_sheet_path = None;
+
+  if let (
+    Some(StoredValueMeta::Image { png_sha256: ha, .. }),
+    Some(StoredValueMeta::Image { png_sha256: hb, .. }),
+  ) = (&run_a.target_output, &run_b.target_output)
+  {
+    let img_a = ImageData::decode_png(&store.get_blob(ha)?)?;
+    let img_b = ImageData::decode_png(&store.get_blob(hb)?)?;
+    let res = compute_image_diff(&img_a, &img_b, &run_a.run_id, &run_b.run_id)?;
+    image_diff_metrics = Some(json!({
+      "identical": res.identical,
+      "max_channel_delta": res.max_channel_delta,
+      "mean_abs_delta": (res.mean_abs_delta * 10000.0).round() / 10000.0,
+      "diff_pixel_pct": (res.diff_pixel_pct * 1000.0).round() / 1000.0,
+    }));
+    if write_sheet {
+      let out_dir = project.repo_root.join(".artflow").join("out");
+      fs::create_dir_all(&out_dir).map_err(|e| ArtflowError::io(&out_dir, e))?;
+      let sheet_path = out_dir.join(format!("diff_{}_{}.png", run_a.run_id, run_b.run_id));
+      let png_bytes = res.sheet.encode_png()?;
+      Store::write_atomic(&sheet_path, &png_bytes, false)?;
+      diff_sheet_path = Some(clean_display_path(&sheet_path));
+    }
+    img_diff_res = Some(res);
+  }
+
+  Ok((
+    RunDiffReport {
+      run_a: run_a.run_id,
+      run_b: run_b.run_id,
+      pipeline_id: run_b.pipeline_id,
+      target: run_b.target,
+      changed_nodes,
+      image_diff_metrics,
+      diff_sheet_path,
+    },
+    img_diff_res,
+  ))
+}
+
+pub fn default_hourly_limit() -> usize {
+  DEFAULT_HOURLY_CALL_LIMIT
+}

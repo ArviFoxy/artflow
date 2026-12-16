@@ -1,0 +1,569 @@
+use artflow::engine::{
+  BuildOptions, build_target, diff_runs, export_target, generate_paid_target, pin_attempt,
+  plan_target, prepare_paid_target, verify_locked_offline,
+};
+use artflow::graph::load_project;
+use artflow::lockfile::all_pinned_digests;
+use artflow::provider::google::{build_request_payload, parse_response_payload};
+use artflow::provider::{
+  FrozenProviderRequest, GenerateOptions, ProviderAdapter, ProviderDispatchError, ProviderResponse,
+};
+use artflow::store::{AttemptOutcome, NodeStatus, Store};
+use artflow::{AlphaMode, ColorSpace, ImageData};
+use base64::Engine as _;
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+use tempfile::TempDir;
+
+fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+  let mut buf = Vec::with_capacity((w * h * 4) as usize);
+  for _ in 0..(w * h) {
+    buf.extend_from_slice(&rgba);
+  }
+  ImageData::new(w, h, ColorSpace::Srgb, AlphaMode::Straight, buf)
+    .unwrap()
+    .encode_png()
+    .unwrap()
+}
+
+fn write_fixture_project(root: &Path) -> std::path::PathBuf {
+  fs::create_dir_all(root.join("emblem")).unwrap();
+  fs::create_dir_all(root.join("out_owned")).unwrap();
+  fs::write(
+    root.join("emblem/crest.png"),
+    make_solid_png(16, 16, [255, 196, 75, 255]),
+  )
+  .unwrap();
+  fs::write(
+    root.join("emblem/ref1.png"),
+    make_solid_png(16, 16, [34, 155, 156, 255]),
+  )
+  .unwrap();
+  fs::write(root.join("emblem/guide.txt"), "Crisp biological illustration.").unwrap();
+  fs::write(root.join("emblem/finish.txt"), "Paint centered on transparency.").unwrap();
+  fs::write(
+    root.join("emblem/palette.yml"),
+    "atp: '#ffc44b'\nadp: '#c4d6eb'\n",
+  )
+  .unwrap();
+
+  fs::write(
+    root.join("emblem/pipeline.yml"),
+    r#"format: 1
+id: emblem
+nodes:
+  source:
+    uses: core.load_png@1
+    with: { file: crest.png }
+  ref1:
+    uses: core.load_png@1
+    with: { file: ref1.png }
+  guide:
+    uses: core.load_text@1
+    with: { file: guide.txt }
+  finish:
+    uses: core.load_text@1
+    with: { file: finish.txt }
+  prompt:
+    uses: text.concat@1
+    in: { parts: [guide.text, finish.text] }
+  thumb:
+    uses: image.resize@1
+    in: { image: source.rgba }
+    with: { width: 8, height: 8, filter: lanczos3 }
+  paint:
+    uses: google.generate_image@1
+    in:
+      prompt: prompt.text
+      images: [source.rgba, ref1.rgba]
+    with:
+      model: gemini-3.1-flash-image-preview
+      size: 1K
+      aspect_ratio: "1:1"
+      seed: 42
+targets:
+  preview: thumb.rgba
+  candidate: paint.rgba
+"#,
+  )
+  .unwrap();
+
+  let manifest_path = root.join("artflow.yml");
+  fs::write(
+    &manifest_path,
+    r#"format: 1
+project_id: test-fixture
+default_target: emblem:preview
+source_roots:
+  - .
+owned_dirs:
+  - out_owned
+pipelines:
+  emblem: emblem/pipeline.yml
+exports:
+  out_owned/preview.png:
+    target: emblem:preview
+    locked: true
+"#,
+  )
+  .unwrap();
+  manifest_path
+}
+
+enum FakeBehavior {
+  Success(Vec<u8>),
+  InvalidPng,
+  Rejected(String),
+  Timeout,
+}
+
+struct FakeProvider {
+  behavior: Mutex<Vec<FakeBehavior>>,
+  calls: Mutex<usize>,
+}
+
+impl FakeProvider {
+  fn new(behaviors: Vec<FakeBehavior>) -> Self {
+    Self {
+      behavior: Mutex::new(behaviors),
+      calls: Mutex::new(0),
+    }
+  }
+
+  fn call_count(&self) -> usize {
+    *self.calls.lock().unwrap()
+  }
+}
+
+impl ProviderAdapter for FakeProvider {
+  fn name(&self) -> &str {
+    "fake"
+  }
+
+  fn dispatch(
+    &self,
+    req: &FrozenProviderRequest,
+  ) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
+    *self.calls.lock().unwrap() += 1;
+    let next = self.behavior.lock().unwrap().remove(0);
+    match next {
+      FakeBehavior::Success(png_bytes) => Ok(ProviderResponse {
+        png_bytes,
+        raw_response_bytes: format!("{{\"ok\":true,\"model\":\"{}\"}}", req.model).into_bytes(),
+        provider_request_id: Some("fake-req-1".into()),
+        returned_model: Some(req.model.clone()),
+      }),
+      FakeBehavior::InvalidPng => Ok(ProviderResponse {
+        png_bytes: b"not-a-valid-png".to_vec(),
+        raw_response_bytes: b"{\"corrupt\":true}".to_vec(),
+        provider_request_id: Some("fake-bad-png".into()),
+        returned_model: Some(req.model.clone()),
+      }),
+      FakeBehavior::Rejected(msg) => Err(ProviderDispatchError::Rejected {
+        message: msg,
+        raw_response: Some(b"{\"error\":\"rejected\"}".to_vec()),
+      }),
+      FakeBehavior::Timeout => Err(ProviderDispatchError::UnknownOutcome {
+        message: "simulated socket timeout".into(),
+      }),
+    }
+  }
+}
+
+#[test]
+fn validation_rejects_duplicate_keys_unknown_fields_cycles_escapes_and_lfs() {
+  let tmp = TempDir::new().unwrap();
+  let reg = artflow::default_registry();
+
+  // Duplicate YAML key.
+  let manifest = write_fixture_project(tmp.path());
+  fs::write(
+    tmp.path().join("emblem/pipeline.yml"),
+    "format: 1\nid: emblem\nnodes:\n  a:\n    uses: core.load_text@1\n    with: { file: guide.txt }\n  a:\n    uses: core.load_text@1\n    with: { file: finish.txt }\ntargets:\n  t: a.text\n",
+  )
+  .unwrap();
+  let err = load_project(&manifest, &reg).unwrap_err().to_string();
+  assert!(err.contains("Duplicate YAML key"), "got: {err}");
+
+  // Unknown field.
+  fs::write(
+    tmp.path().join("emblem/pipeline.yml"),
+    "format: 1\nid: emblem\nextra_bogus: 123\nnodes: {}\ntargets: {}\n",
+  )
+  .unwrap();
+  assert!(load_project(&manifest, &reg).is_err());
+
+  // Cycle detection.
+  fs::write(
+    tmp.path().join("emblem/pipeline.yml"),
+    r#"format: 1
+id: emblem
+nodes:
+  a:
+    uses: text.concat@1
+    in: { parts: [b.text] }
+  b:
+    uses: text.concat@1
+    in: { parts: [a.text] }
+targets:
+  t: a.text
+"#,
+  )
+  .unwrap();
+  let err = load_project(&manifest, &reg).unwrap_err().to_string();
+  assert!(err.contains("Cycle detected"), "got: {err}");
+
+  // LFS pointer detection.
+  let tmp2 = TempDir::new().unwrap();
+  let manifest2 = write_fixture_project(tmp2.path());
+  fs::write(
+    tmp2.path().join("emblem/crest.png"),
+    "version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 123\n",
+  )
+  .unwrap();
+  let err = load_project(&manifest2, &reg).unwrap_err().to_string();
+  assert!(err.contains("Unresolved Git LFS pointer"), "got: {err}");
+}
+
+#[test]
+fn offline_build_caching_diff_and_ownership_verification() {
+  let tmp = TempDir::new().unwrap();
+  let data_tmp = TempDir::new().unwrap();
+  let manifest = write_fixture_project(tmp.path());
+  let reg = artflow::default_registry();
+  let project = load_project(&manifest, &reg).unwrap();
+  let store = Store::open_at(data_tmp.path().to_path_buf()).unwrap();
+
+  // First build succeeds and materializes preview PNG.
+  let (run1, _) = build_target(&project, &reg, &store, "emblem:preview", &BuildOptions::default()).unwrap();
+  assert_eq!(run1.status, "succeeded");
+  assert_eq!(run1.nodes["thumb"].status, NodeStatus::Succeeded);
+  assert!(run1.materialized_outputs.contains_key("emblem:preview"));
+
+  // Second build hits cache for every node.
+  let (run2, _) = build_target(&project, &reg, &store, "emblem:preview", &BuildOptions::default()).unwrap();
+  assert_eq!(run2.nodes["thumb"].status, NodeStatus::Cached);
+
+  // Edit input image -> rebuilds thumb and produces non-zero diff sheet.
+  fs::write(
+    tmp.path().join("emblem/crest.png"),
+    make_solid_png(16, 16, [100, 200, 255, 255]),
+  )
+  .unwrap();
+  let project2 = load_project(&manifest, &reg).unwrap();
+  let plan = plan_target(&project2, &store, "emblem:preview").unwrap();
+  assert_eq!(plan.nodes.last().unwrap().action, "build");
+  let (run3, _) = build_target(&project2, &reg, &store, "emblem:preview", &BuildOptions::default()).unwrap();
+  assert_eq!(run3.nodes["thumb"].status, NodeStatus::Succeeded);
+
+  let (diff, img_res) = diff_runs(&project2, &store, &run1.run_id, &run3.run_id, true).unwrap();
+  assert!(!img_res.unwrap().identical);
+  assert!(diff.diff_sheet_path.as_ref().is_some_and(|p| Path::new(p).is_file()));
+
+  // Export & verify locked offline.
+  let exported = export_target(&project2, &reg, &store, "emblem:preview", false).unwrap();
+  assert_eq!(exported.len(), 1);
+  let verified = verify_locked_offline(&project2, &reg, &store).unwrap();
+  assert_eq!(verified.len(), 1);
+
+  // Hand-editing an owned exported PNG must fail verification!
+  fs::write(
+    tmp.path().join("out_owned/preview.png"),
+    make_solid_png(8, 8, [0, 0, 0, 255]),
+  )
+  .unwrap();
+  let err = verify_locked_offline(&project2, &reg, &store).unwrap_err().to_string();
+  assert!(err.contains("Hand-edits or off-pipeline scripts are forbidden"), "got: {err}");
+
+  // Restore clean export, then drop an unmanaged extra PNG in owned_dirs -> must fail!
+  export_target(&project2, &reg, &store, "emblem:preview", false).unwrap();
+  fs::write(
+    tmp.path().join("out_owned/sneaky.png"),
+    make_solid_png(4, 4, [255, 0, 0, 255]),
+  )
+  .unwrap();
+  let err = verify_locked_offline(&project2, &reg, &store).unwrap_err().to_string();
+  assert!(err.contains("Unmanaged PNG"), "got: {err}");
+}
+
+#[test]
+fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
+  let tmp = TempDir::new().unwrap();
+  let data_tmp = TempDir::new().unwrap();
+  let manifest = write_fixture_project(tmp.path());
+  let reg = artflow::default_registry();
+  let project = load_project(&manifest, &reg).unwrap();
+  let store = Store::open_at(data_tmp.path().to_path_buf()).unwrap();
+
+  // Ordinary build on paid target never calls provider -> returns Blocked with helpful hint.
+  let (blocked_run, _) =
+    build_target(&project, &reg, &store, "emblem:candidate", &BuildOptions::default()).unwrap();
+  assert_eq!(blocked_run.status, "blocked");
+  assert_eq!(blocked_run.nodes["paint"].status, NodeStatus::Blocked);
+
+  // Prepare freezes exact request without network call.
+  let (prep1, _) = prepare_paid_target(&project, &reg, &store, "emblem:candidate").unwrap();
+  assert_eq!(prep1.input_image_sha256s.len(), 2);
+
+  // Missing --allow-paid-generation rejected before calling adapter.
+  let sample1_png = make_solid_png(16, 16, [250, 210, 90, 255]);
+  let sample2_png = make_solid_png(16, 16, [230, 180, 60, 255]);
+  let fake = FakeProvider::new(vec![
+    FakeBehavior::Success(sample1_png.clone()),
+    FakeBehavior::Success(sample2_png.clone()),
+    FakeBehavior::InvalidPng,
+    FakeBehavior::Rejected("rate limit".into()),
+    FakeBehavior::Timeout,
+  ]);
+
+  let bad_opts = GenerateOptions {
+    allow_paid_generation: false,
+    prep_id: prep1.prep_id.clone(),
+    expected_request_digest: prep1.request_digest.clone(),
+    max_requests: 1,
+    require_tty: false,
+    hourly_limit: 12,
+  };
+  assert!(generate_paid_target(&project, &reg, &store, "emblem:candidate", &bad_opts, &fake).is_err());
+  assert_eq!(fake.call_count(), 0);
+
+  // Non-TTY enforcement blocks agent shells (when require_tty=true under test harness).
+  let tty_opts = GenerateOptions {
+    allow_paid_generation: true,
+    prep_id: prep1.prep_id.clone(),
+    expected_request_digest: prep1.request_digest.clone(),
+    max_requests: 1,
+    require_tty: true,
+    hourly_limit: 12,
+  };
+  let tty_err = generate_paid_target(&project, &reg, &store, "emblem:candidate", &tty_opts, &fake)
+    .unwrap_err()
+    .to_string();
+  assert!(tty_err.contains("interactive terminal"), "got: {tty_err}");
+  assert_eq!(fake.call_count(), 0);
+
+  // Authorized generation succeeds and consumes prep atomically.
+  let ok_opts = GenerateOptions {
+    allow_paid_generation: true,
+    prep_id: prep1.prep_id.clone(),
+    expected_request_digest: prep1.request_digest.clone(),
+    max_requests: 1,
+    require_tty: false,
+    hourly_limit: 12,
+  };
+  let att1 = generate_paid_target(&project, &reg, &store, "emblem:candidate", &ok_opts, &fake).unwrap();
+  assert_eq!(att1.outcome, AttemptOutcome::Succeeded);
+  assert_eq!(fake.call_count(), 1);
+
+  // Replaying same prep_id fails (double-spend prevented).
+  assert!(generate_paid_target(&project, &reg, &store, "emblem:candidate", &ok_opts, &fake).is_err());
+  assert_eq!(fake.call_count(), 1);
+
+  // Second sample for same request, invalid PNG archival, rejection, and timeout (unknown).
+  let (prep2, _) = prepare_paid_target(&project, &reg, &store, "emblem:candidate").unwrap();
+  assert_eq!(prep2.matching_attempts.len(), 1);
+  let att2 = generate_paid_target(
+    &project,
+    &reg,
+    &store,
+    "emblem:candidate",
+    &GenerateOptions {
+      prep_id: prep2.prep_id,
+      expected_request_digest: prep2.request_digest,
+      ..ok_opts
+    },
+    &fake,
+  )
+  .unwrap();
+  assert_eq!(att2.outcome, AttemptOutcome::Succeeded);
+  assert_ne!(att1.attempt_id, att2.attempt_id);
+
+  let (prep3, _) = prepare_paid_target(&project, &reg, &store, "emblem:candidate").unwrap();
+  let att3 = generate_paid_target(
+    &project,
+    &reg,
+    &store,
+    "emblem:candidate",
+    &GenerateOptions {
+      prep_id: prep3.prep_id,
+      expected_request_digest: prep3.request_digest,
+      ..ok_opts
+    },
+    &fake,
+  )
+  .unwrap();
+  assert_eq!(att3.outcome, AttemptOutcome::Rejected);
+  assert!(att3.output_png_sha256.is_some()); // Invalid raw bytes still archived!
+
+  let (prep4, _) = prepare_paid_target(&project, &reg, &store, "emblem:candidate").unwrap();
+  let att4 = generate_paid_target(
+    &project,
+    &reg,
+    &store,
+    "emblem:candidate",
+    &GenerateOptions {
+      prep_id: prep4.prep_id,
+      expected_request_digest: prep4.request_digest,
+      ..ok_opts
+    },
+    &fake,
+  )
+  .unwrap();
+  assert_eq!(att4.outcome, AttemptOutcome::Rejected);
+
+  let (prep5, _) = prepare_paid_target(&project, &reg, &store, "emblem:candidate").unwrap();
+  let att5 = generate_paid_target(
+    &project,
+    &reg,
+    &store,
+    "emblem:candidate",
+    &GenerateOptions {
+      prep_id: prep5.prep_id,
+      expected_request_digest: prep5.request_digest,
+      ..ok_opts
+    },
+    &fake,
+  )
+  .unwrap();
+  assert_eq!(att5.outcome, AttemptOutcome::Unknown);
+
+  // Pin attempt 1 -> offline build now replays pinned original with zero network calls!
+  let lock_path = pin_attempt(&project, &reg, &store, "emblem:candidate", &att1.attempt_id, false).unwrap();
+  assert!(lock_path.is_file());
+
+  // Prune disposable local cache -> paid history and pinned blobs survive intact.
+  let pinned = all_pinned_digests(&project).unwrap();
+  let _ = store.prune_local_cache(&pinned).unwrap();
+  assert_eq!(store.list_attempts(None).unwrap().len(), 5);
+  assert!(store.get_blob(att1.output_png_sha256.as_ref().unwrap()).is_ok());
+
+  let (replayed, _) =
+    build_target(&project, &reg, &store, "emblem:candidate", &BuildOptions::default()).unwrap();
+  assert_eq!(replayed.status, "succeeded");
+  assert_eq!(replayed.nodes["paint"].status, NodeStatus::PinnedReplay);
+
+  // Changing the prompt invalidates the pin cleanly instead of silently reusing stale art.
+  fs::write(tmp.path().join("emblem/finish.txt"), "Different shading style.").unwrap();
+  let project_changed = load_project(&manifest, &reg).unwrap();
+  let (stale_run, _) = build_target(
+    &project_changed,
+    &reg,
+    &store,
+    "emblem:candidate",
+    &BuildOptions::default(),
+  )
+  .unwrap();
+  assert_eq!(stale_run.status, "blocked");
+  assert_eq!(stale_run.nodes["paint"].status, NodeStatus::Blocked);
+}
+
+#[test]
+fn google_payload_serialization_and_response_decoding() {
+  let png = make_solid_png(4, 4, [10, 20, 30, 255]);
+  let req = FrozenProviderRequest {
+    provider: "google".into(),
+    endpoint: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-image-preview:generateContent".into(),
+    model: "gemini-3.1-flash-image-preview".into(),
+    prompt_text: "Paint molecule".into(),
+    prompt_sha256: "abc".into(),
+    input_pngs: vec![png.clone()],
+    input_image_sha256s: vec!["def".into()],
+    params: [("seed".into(), json!(42)), ("size".into(), json!("1K"))].into_iter().collect(),
+    request_digest: "req1".into(),
+  };
+  let body = build_request_payload(&req);
+  assert_eq!(body["contents"][0]["parts"].as_array().unwrap().len(), 2);
+  assert_eq!(body["generationConfig"]["seed"], json!(42));
+
+  let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+  let resp_json = json!({
+    "modelVersion": "gemini-3.1-flash-image-preview-001",
+    "responseId": "resp-123",
+    "candidates": [{
+      "content": {
+        "parts": [{
+          "inlineData": { "mimeType": "image/png", "data": b64 }
+        }]
+      }
+    }]
+  });
+  let parsed = parse_response_payload(resp_json.to_string().as_bytes()).unwrap();
+  assert_eq!(parsed.png_bytes, png);
+  assert_eq!(parsed.provider_request_id.as_deref(), Some("resp-123"));
+}
+
+#[test]
+fn read_only_viewer_serves_runs_blobs_and_rejects_writes_and_foreign_origins() {
+  let tmp = TempDir::new().unwrap();
+  let data_tmp = TempDir::new().unwrap();
+  let manifest = write_fixture_project(tmp.path());
+  let reg = std::sync::Arc::new(artflow::default_registry());
+  let project = load_project(&manifest, &reg).unwrap();
+  let store = Store::open_at(data_tmp.path().to_path_buf()).unwrap();
+
+  let (run, _) =
+    build_target(&project, &reg, &store, "emblem:preview", &BuildOptions::default()).unwrap();
+  let png_sha = run.nodes["thumb"].preview_png_sha256.clone().unwrap();
+
+  let rt = tokio::runtime::Runtime::new().unwrap();
+  rt.block_on(async move {
+    let dist_dir = tmp.path().join("web_dist");
+    fs::create_dir_all(&dist_dir).unwrap();
+    fs::write(dist_dir.join("index.html"), "<html>artflow-ui</html>").unwrap();
+
+    let app = artflow::viewer::build_router(manifest, reg, store, dist_dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+      .http_status_as_error(false)
+      .build()
+      .into();
+
+    // GET /api/v1/project returns 200 with pipeline graph.
+    let proj_resp = agent.get(&format!("{base}/api/v1/project")).call().unwrap();
+    assert_eq!(proj_resp.status().as_u16(), 200);
+    let proj_json: serde_json::Value = proj_resp.into_body().read_json().unwrap();
+    assert_eq!(proj_json["project_id"], json!("test-fixture"));
+
+    // GET /api/v1/runs returns our recorded run.
+    let runs_resp = agent.get(&format!("{base}/api/v1/runs")).call().unwrap();
+    assert_eq!(runs_resp.status().as_u16(), 200);
+    let runs_json: serde_json::Value = runs_resp.into_body().read_json().unwrap();
+    assert_eq!(runs_json["runs"][0]["run_id"], json!(run.run_id));
+
+    // GET /api/v1/blobs/<sha>/png serves the image/png bytes.
+    let blob_resp = agent
+      .get(&format!("{base}/api/v1/blobs/{png_sha}/png"))
+      .call()
+      .unwrap();
+    assert_eq!(blob_resp.status().as_u16(), 200);
+    assert_eq!(
+      blob_resp.headers().get("content-type").unwrap(),
+      "image/png"
+    );
+
+    // POST is strictly rejected (405 Method Not Allowed).
+    let post_resp = agent
+      .post(&format!("{base}/api/v1/project"))
+      .send_empty()
+      .unwrap();
+    assert_eq!(post_resp.status().as_u16(), 405);
+
+    // Foreign Origin is strictly rejected (403 Forbidden).
+    let evil_resp = agent
+      .get(&format!("{base}/api/v1/project"))
+      .header("Origin", "https://evil.example")
+      .call()
+      .unwrap();
+    assert_eq!(evil_resp.status().as_u16(), 403);
+
+    server.abort();
+  });
+}
