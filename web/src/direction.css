@@ -1,0 +1,22 @@
+direction-dial {display:block;--az:#8ce5c5;--el:#b7adff}
+direction-dial [data-axis="azimuth"] {color:var(--az)}
+direction-dial [data-axis="elevation"] {color:var(--el)}
+.direction-plot {background:radial-gradient(ellipse at 62% 40%,#202b38,#111720 78%);border-radius:12px;user-select:none}
+.direction-plot svg {display:block;width:100%;font-variant-numeric:tabular-nums}
+direction-dial[editable] svg {touch-action:none}
+direction-dial[editable] svg [data-axis] {cursor:grab}
+direction-dial[editable] svg [data-axis]:active {cursor:grabbing}
+direction-dial[editable] .direction-plot {margin-bottom:12px}
+.node-card direction-dial {margin:2px 9px}
+.node-card .direction-plot {pointer-events:none}
+.angle-values,.vector-readout {display:flex;justify-content:space-around;font-variant-numeric:tabular-nums;padding:6px 0}
+.angle-values {font-size:13px}
+.vector-readout {background:#111720;color:var(--muted);font:13px Consolas,monospace;border-radius:8px;margin-top:10px;padding:10px}
+.axis-control {display:grid;grid-template-columns:5em 1fr 5.6em;align-items:center;gap:8px;padding:6px 0}
+.axis-control input[type=range] {min-width:0;width:100%;margin:0;cursor:pointer;
+  appearance:none;border-radius:6px;height:5px;background:linear-gradient(to right,currentColor var(--progress),#343f50 var(--progress))}
+.axis-control label {display:flex;align-items:center;border-radius:7px;background:#111720;padding-right:6px}
+.axis-control input[type=number] {background:none;color:#f2f5ff;border:none;padding:7px 0 7px 6px;width:100%;text-align:right;font-variant-numeric:tabular-nums}
+.axis-control input[type=range]::-webkit-slider-thumb {appearance:none;width:14px;height:14px;border-radius:50%;
+  background:currentColor;border:2px solid #172029;box-shadow:0 0 0 1px currentColor}
+.axis-control input[type=range]::-moz-range-thumb {width:12px;height:12px;border-radius:50%;background:currentColor;border:2px solid #172029}

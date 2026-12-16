@@ -1,3 +1,4 @@
+import './direction-dial';
 import {LitElement, html, nothing} from 'lit';
 import {customElement, property} from 'lit/decorators.js';
 import {classMap} from 'lit/directives/class-map.js';
@@ -22,10 +23,12 @@ export function nodeSize(node: ResolvedNode, content: ContentPreview | undefined
   const wide = wideImages.has(node.uses);
   const reference = node.uses === 'core.load_png@1';
   const text = content?.kind === 'text' || content?.kind === 'error';
-  const w = wide ? 390 : reference ? 172 : text ? 300 : 220;
+  const angle = node.uses === 'math.direction3@1';
+  const w = angle ? 256 : wide ? 390 : reference ? 172 : text ? 300 : 220;
   const thumbH = !hasImage ? 0 : wide ? 248 : reference ? 106 : node.uses === 'image.resize@1' ? 104 : 150;
   const rows = Math.max(node.inputs.length, node.outputs.length, 1);
   let h = 38 + rows * 19;
+  if (angle) h += 210;
   if (hasImage) h += thumbH + 8;
   if (content?.kind === 'color') h += 30;
   if (text) h += content.text.trim() ? 168 : 36;
@@ -130,6 +133,8 @@ export class GraphNode extends NodePart {
         <span class="status-dot ${status}" title=${status.replace('_', ' ')}></span>
       </div>
       <node-sockets .inputs=${node.inputs} .outputs=${node.outputs}></node-sockets>
+      ${node.uses === 'math.direction3@1'
+        ? html`<direction-dial .angles=${node.params}></direction-dial>` : nothing}
       <node-value .value=${this.contentPreview}></node-value>
       ${node.execution_class === 'provider' ? html`<div class="model-name">${node.params.model}</div>` : nothing}
       ${this.imageUrl ? html`<node-image .url=${this.imageUrl} .label=${node.title} .height=${rect.thumbH}></node-image>` : nothing}

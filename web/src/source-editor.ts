@@ -8,6 +8,7 @@ import {oneDark} from '@codemirror/theme-one-dark';
 import {parseDocument,stringify} from 'yaml';
 import {diffLines} from 'diff';
 import './color-studio';
+import type {Angles} from './direction';
 import './editor.css';
 
 interface Source {file:string; revision:string; text:boolean; value:unknown}
@@ -17,6 +18,8 @@ export class SourceEditor extends LitElement {
   protected createRenderRoot(){return this;}
   @property() endpoint='';
   @property() heading='';
+  @property({type:Boolean}) direction=false;
+  @state() private angles?:Angles;
   @property({attribute:false}) swatches:{hex:string;label:string}[]=[];
   @state() private source?:Source;
   @state() private message='';
@@ -54,10 +57,11 @@ export class SourceEditor extends LitElement {
       if(!res.ok) throw Error(src.error);
       if(!this.isConnected)return;
       this.source=src;
+      if(this.direction) this.angles=src.value;
       this.color=!src.text && typeof src.value==='string' && /^#[0-9a-f]{6}$/i.test(src.value);
       this.initial=this.draft=this.color||src.text?src.value:stringify(src.value);
       await this.updateComplete;
-      if(!this.color && !src.text && this.isConnected){
+      if(!this.color && !this.direction && !src.text && this.isConnected){
         this.editor=new EditorView({parent:this.querySelector('.yaml-editor')!,doc:this.draft,
           extensions:[basicSetup,yaml(),oneDark,EditorView.lineWrapping,
             linter(view=>parseDocument(view.state.doc.toString()).errors.map(e=>({
@@ -103,7 +107,12 @@ export class SourceEditor extends LitElement {
     return html`<div class="edit-inline">
       <div class="source-file">${src?.file}</div>
       <div class="edit-body" ?inert=${this.saving}>
-      ${!src ? nothing : this.color
+      ${!src ? nothing : this.angles
+        ? html`<direction-dial editable .angles=${this.angles} @direction-change=${(event:CustomEvent<Angles>)=>{
+            this.angles=event.detail;
+            this.draft=stringify(this.angles);
+          }}></direction-dial>`
+        : this.color
         ? html`<color-studio .initial=${src.value} .swatches=${this.swatches} @picked=${(e:CustomEvent)=>{
           this.error=e.detail?'':'Enter a six-digit hex color';
           if(e.detail)this.draft=e.detail;

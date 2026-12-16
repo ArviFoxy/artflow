@@ -426,8 +426,9 @@ export class ArtflowApp extends LitElement {
     if(!editable)return nothing;
     this.editorModule ??= import('./source-editor');
     const url=`/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(node.id)}/source`;
+    const direction = node.uses === 'math.direction3@1';
     const editor=keyed(url+this.editorVersion,html`<source-editor
-      .endpoint=${url} .heading=${node.title}
+      .endpoint=${url} .heading=${node.title} .direction=${direction}
       .swatches=${Object.entries(this.project?.node_previews[this.selectedPipeline]??{}).flatMap(([id,c])=>
         c.kind==='color'?[{hex:c.hex,label:pipe.nodes[id]?.title??id}]:[])}
       @dirty=${(e:CustomEvent)=>{
@@ -448,7 +449,7 @@ export class ArtflowApp extends LitElement {
         void this.loadAll();
       }}
     ></source-editor>`);
-    if(node.execution_class==='loader')return editor;
+    if(node.execution_class==='loader' || direction)return editor;
     return html`<details class="params"><summary>Parameters</summary>${editor}</details>`;
   }
 
