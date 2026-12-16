@@ -234,10 +234,33 @@ export class ArtflowApp extends LitElement {
     this.dragging = false;
   }
 
+  private zoomAround(nextZoomRaw: number, anchorX: number, anchorY: number) {
+    const nextZoom = Math.max(0.2, Math.min(2.5, nextZoomRaw));
+    const ratio = nextZoom / this.zoom;
+    this.panX = anchorX - (anchorX - this.panX) * ratio;
+    this.panY = anchorY - (anchorY - this.panY) * ratio;
+    this.zoom = nextZoom;
+  }
+
+  private zoomCenter(factor: number) {
+    const wrap = this.querySelector('.canvas-wrap') as HTMLElement | null;
+    if (!wrap) {
+      this.zoom = Math.max(0.2, Math.min(2.5, this.zoom * factor));
+      return;
+    }
+    const rect = wrap.getBoundingClientRect();
+    this.zoomAround(this.zoom * factor, rect.width / 2, rect.height / 2);
+  }
+
   private onCanvasWheel(e: WheelEvent) {
     e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.1 : 0.9;
-    this.zoom = Math.max(0.28, Math.min(2.2, this.zoom * factor));
+    const wrap = e.currentTarget as HTMLElement;
+    const rect = wrap.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const clampedDelta = Math.max(-200, Math.min(200, e.deltaY));
+    const factor = Math.exp(-clampedDelta * 0.0015);
+    this.zoomAround(this.zoom * factor, mx, my);
   }
 
   private fitGraph() {
@@ -750,8 +773,8 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
             <div class="canvas-hud">
               <button @click=${this.fitGraph}>Fit</button>
               <button @click=${() => (this.zoom = 1)}>100%</button>
-              <button @click=${() => (this.zoom = Math.min(2.2, this.zoom * 1.15))}>+</button>
-              <button @click=${() => (this.zoom = Math.max(0.28, this.zoom / 1.15))}>-</button>
+              <button @click=${() => this.zoomCenter(1.18)}>+</button>
+              <button @click=${() => this.zoomCenter(1 / 1.18)}>-</button>
               <span class="pill">${Math.round(this.zoom * 100)}%</span>
             </div>
           </div>
