@@ -37,6 +37,12 @@ impl LocalNode for FormatString {
       node_type: "text.format@1".into(),
       message,
     };
+    let optional = match ctx.params.get("optional") {
+      None => &[][..],
+      Some(serde_json::Value::Array(names))
+        if names.iter().all(|v| v.as_str().is_some_and(valid_name)) => names.as_slice(),
+      _ => return Err(error("Expected a list of optional placeholder names".into())),
+    };
     // Scan only the original template. Braces in substituted text are literal.
     let mut rest = ctx.input("template")?.as_text()?;
     let mut text = String::with_capacity(rest.len());
@@ -52,10 +58,19 @@ impl LocalNode for FormatString {
       if !valid_name(name) {
         return Err(error(format!("Invalid placeholder name '{name}'")));
       }
-      match ctx
-        .inputs
-        .get(name)
-        .ok_or_else(|| error(format!("No input connected for '{{{{{name}}}}}'")))?
+      let value = ctx.inputs.get(name);
+      if optional.iter().any(|field| field == name)
+        && (value.is_none() || matches!(value, Some(Value::Text(s)) if s.trim().is_empty()))
+      {
+        // An omitted paragraph must leave the original prompt bytes unchanged.
+        rest = if text.is_empty() || text.ends_with("\n\n") {
+          after.strip_prefix("\n\n").unwrap_or(after)
+        } else {
+          after
+        };
+        continue;
+      }
+      match value.ok_or_else(|| error(format!("No input connected for '{{{{{name}}}}}'")))?
       {
         Value::Text(s) => text.push_str(s.trim()),
         Value::Scalar(v) => text.push_str(&v.to_string()),
@@ -97,12 +112,13 @@ mod tests {
           payload: vec![],
         },
       ),
+      ("empty".into(), Value::Text("  ".into())),
       ("scale".into(), Value::Scalar(1.5)),
     ]);
     let result = FormatString.execute(&NodeContext {
       node_id: "test",
       inputs: &inputs,
-      params: &BTreeMap::new(),
+      params: &BTreeMap::from([("optional".into(), serde_json::json!(["empty", "extra"]))]),
     })?;
     Ok(result.values["text"].as_text()?.to_string())
   }
@@ -113,6 +129,13 @@ mod tests {
       render("{{ label }} {{color}}/{{color}} {{scale}}").unwrap(),
       "{{color}} #123456/#123456 1.5"
     );
+  }
+
+  #[test]
+  fn optional_paragraphs_leave_no_separator_when_blank_or_unconnected() {
+    assert_eq!(render("First\n\n{{empty}}\n\n{{extra}}\n\nLast").unwrap(), "First\n\nLast");
+    assert_eq!(render("{{extra}}\n\nLast").unwrap(), "Last");
+    assert_eq!(render("a{{empty}} b").unwrap(), "a b");
   }
 
   #[test]
