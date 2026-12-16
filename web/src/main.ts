@@ -1,3 +1,4 @@
+import {GraphViewport} from './viewport';
 import {submitRun, sameNode, type RunTarget, type SendRun} from './execution';
 import {keyed} from 'lit/directives/keyed.js';
 import {diffLines} from 'diff';
@@ -66,18 +67,11 @@ export class ArtflowApp extends LitElement {
   @state() private layoutError: string | null = null;
   private layoutVersion = 0;
 
-  @state() private panX = 24;
-  @state() private panY = 24;
-  @state() private zoom = 0.65;
-  @state() private dragging = false;
-  private dragStartX = 0;
-  private dragStartY = 0;
-  private pointerDownX = 0;
-  private pointerDownY = 0;
-  private hasAutoFitted = false;
-  private followFit = true;
-  private resize = new ResizeObserver(()=>{if(this.followFit)this.fitGraph();});
-  firstUpdated(){this.resize.observe(this.querySelector('.canvas-wrap')!);}
+  private readonly viewport = new GraphViewport();
+
+  firstUpdated() {
+    this.viewport.connect(this.querySelector('.canvas-wrap')!);
+  }
 
   @state() private previewScale: 'fit' | '1x' | '2x' | '4x' | '8x' = 'fit';
   @state() private previewBg: 'checker' | 'dark' | 'light' | 'game' = 'checker';
@@ -94,6 +88,7 @@ export class ArtflowApp extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
+    if (this.hasUpdated) this.viewport.connect(this.querySelector('.canvas-wrap')!);
     window.addEventListener('keydown', this.onKeyDownBound);
     void this.loadAll();
     this.connectSse();
@@ -103,7 +98,7 @@ export class ArtflowApp extends LitElement {
     super.disconnectedCallback();
     window.removeEventListener('keydown', this.onKeyDownBound);
     this.sse?.close();
-    this.resize.disconnect();
+    this.viewport.disconnect();
   }
 
   private stale = new Set<string>();
@@ -147,7 +142,7 @@ export class ArtflowApp extends LitElement {
       this.selectedPipeline = pipeRun.pipeline_id;
     }
 
-    await this.recomputeLayout(!this.hasAutoFitted);
+    await this.recomputeLayout();
   }
 
   private async recomputeLayout(autoFit = false) {
@@ -175,11 +170,8 @@ export class ArtflowApp extends LitElement {
       if (ver !== this.layoutVersion) return;
       this.layout = res;
       this.layoutError = null;
-      if (autoFit || this.followFit) {
-        await this.updateComplete;
-        this.fitGraph();
-        this.hasAutoFitted = true;
-      }
+      await this.updateComplete;
+      if (ver === this.layoutVersion && this.isConnected) this.viewport.setGraph(res, autoFit);
     } catch (err) {
       if (ver !== this.layoutVersion) return;
       this.layoutError = String(err);
@@ -324,77 +316,6 @@ export class ArtflowApp extends LitElement {
     if (content?.kind === 'yaml') extra += content.text.split('\n').length * 19 + 16;
     if (node.execution_class === 'provider') extra += 36;
     return { w, h: headerAndSocks + extra, thumbH };
-  }
-
-  private zoomAround(nextZoomRaw: number, anchorX: number, anchorY: number) {
-    this.followFit=false;
-    const nextZoom = Math.max(0.18, Math.min(2.5, nextZoomRaw));
-    const ratio = nextZoom / this.zoom;
-    this.panX = anchorX - (anchorX - this.panX) * ratio;
-    this.panY = anchorY - (anchorY - this.panY) * ratio;
-    this.zoom = nextZoom;
-  }
-
-  private zoomCenter(factor: number) {
-    const wrap = this.querySelector('.canvas-wrap') as HTMLElement | null;
-    if (!wrap) {
-      this.zoom = Math.max(0.18, Math.min(2.5, this.zoom * factor));
-      return;
-    }
-    const rect = wrap.getBoundingClientRect();
-    this.zoomAround(this.zoom * factor, rect.width / 2, rect.height / 2);
-  }
-
-  private onCanvasMouseDown(e: MouseEvent) {
-    if ((e.target as HTMLElement).closest('.node-card, .canvas-hud')) return;
-    this.dragging = true;
-    this.pointerDownX = e.clientX;
-    this.pointerDownY = e.clientY;
-    this.dragStartX = e.clientX - this.panX;
-    this.dragStartY = e.clientY - this.panY;
-  }
-
-  private onCanvasMouseMove(e: MouseEvent) {
-    if (!this.dragging) return;
-    if(Math.hypot(e.clientX-this.pointerDownX,e.clientY-this.pointerDownY)>4)this.followFit=false;
-    this.panX = e.clientX - this.dragStartX;
-    this.panY = e.clientY - this.dragStartY;
-  }
-
-  private onCanvasMouseUp(e: MouseEvent) {
-    if (!this.dragging) return;
-    this.dragging = false;
-    const moved = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
-    if (moved < 5 && !(e.target as HTMLElement).closest('.node-card') && !(e.target as HTMLElement).closest('.canvas-hud')) {
-      this.selectNode(null);
-    }
-  }
-
-  private onCanvasWheel(e: WheelEvent) {
-    e.preventDefault();
-    const wrap = e.currentTarget as HTMLElement;
-    const rect = wrap.getBoundingClientRect();
-    const mx = e.clientX - rect.left;
-    const my = e.clientY - rect.top;
-    const clampedDelta = Math.max(-200, Math.min(200, e.deltaY));
-    const factor = Math.exp(-clampedDelta * 0.0015);
-    this.zoomAround(this.zoom * factor, mx, my);
-  }
-
-  private fitGraph() {
-    const layout = this.layout;
-    const wrap = this.querySelector('.canvas-wrap') as HTMLElement | null;
-    if (!layout || !wrap) return;
-    const rect = wrap.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    this.followFit=true;
-    const pad = 24;
-    const sx = (rect.width - pad * 2) / layout.width;
-    const sy = (rect.height - pad * 2) / layout.height;
-    const nextZoom = Math.max(0.2, Math.min(1.0, Math.min(sx, sy)));
-    this.zoom = nextZoom;
-    this.panX = Math.round((rect.width - layout.width * nextZoom) / 2);
-    this.panY = Math.round((rect.height - layout.height * nextZoom) / 2);
   }
 
   private renderWires(layout: ElkLayoutResult, run: RunRecord | null) {
@@ -570,11 +491,7 @@ export class ArtflowApp extends LitElement {
       const panel=this.querySelector('.panel-body');
       if(panel)panel.scrollTop=0;
       const n=id && this.layout?.nodes[id];
-      const wrap=this.querySelector('.canvas-wrap');
-      if(n&&wrap&&!this.followFit){
-        const dx=wrap.clientWidth-30-this.panX-(n.x+n.w)*this.zoom;
-        this.panX+=Math.max(24-this.panX-n.x*this.zoom,Math.min(0,dx));
-      }
+      if (n) this.viewport.reveal(n);
     });
   }
 
@@ -851,10 +768,7 @@ export class ArtflowApp extends LitElement {
     return html`
       <div class="app">
         <header class="topbar">
-          <span class="brand"><svg width="26" height="26" viewBox="0 0 26 26" fill="none" aria-hidden="true">
-            <path d="M3 17 11 4Q13 1 15 4L23 17Q24 19 21 19H16L13 14 10 19H5Q2 19 3 17" fill="currentColor"/>
-            <path d="m13 17 3.5 5h-7z" fill="#8ca7ff"/>
-          </svg>Artflow</span>
+          <span class="brand"><img src="/artflow.svg" width="26" height="26" alt="">Artflow</span>
 
 
           ${this.project
@@ -928,19 +842,19 @@ export class ArtflowApp extends LitElement {
 
         <div class="workspace ${studio?'with-studio':''} ${this.selectedNodeId || this.sidebarTab === 'history' ? 'has-panel' : ''}">
           <div
-            class="canvas-wrap ${this.dragging ? 'dragging' : ''}"
-            @mousedown=${this.onCanvasMouseDown}
-            @mousemove=${this.onCanvasMouseMove}
-            @mouseup=${this.onCanvasMouseUp}
-            @mouseleave=${() => (this.dragging = false)}
-            @wheel=${this.onCanvasWheel}
+            class="canvas-wrap"
+            @pointerdown=${this.viewport.pointerDown}
+            @pointermove=${this.viewport.pointerMove}
+            @pointerup=${(event: PointerEvent) => {
+              if (this.viewport.pointerUp(event)) this.selectNode(null);
+            }}
+            @pointercancel=${this.viewport.endDrag}
+            @lostpointercapture=${this.viewport.endDrag}
+            @wheel=${this.viewport.wheel}
           >
-            ${pipe && layout
-              ? html`
-                  <div
-                    class="canvas-stage"
-                    style="transform: translate(${this.panX}px, ${this.panY}px) scale(${this.zoom});"
-                  >
+            <div class="canvas-stage">
+              ${pipe && layout
+                ? html`
                     ${layout.groups.map(
                       (g) => html`
                         <div
@@ -960,17 +874,18 @@ export class ArtflowApp extends LitElement {
                     ${layout.visibleNodeIds.map((id) =>
                       pipe.nodes[id] ? this.renderNodeCard(pipe.nodes[id], layout.nodes[id], run) : nothing
                     )}
-                  </div>
-                `
-              : this.layoutError
-                ? html`<div style="padding:32px; color:#fca5a5;">Layout error: ${this.layoutError}</div>`
-                : html`<div style="padding:32px; color:var(--muted);">Loading pipeline...</div>`}
+                  `
+                : nothing}
+            </div>
+            ${pipe && layout ? nothing : this.layoutError
+              ? html`<div style="padding:32px; color:#fca5a5;">Layout error: ${this.layoutError}</div>`
+              : html`<div style="padding:32px; color:var(--muted);">Loading pipeline...</div>`}
 
             <div class="canvas-hud">
-              <button @click=${this.fitGraph} title="Fit graph"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M1 6V1h5m4 0h5v5m0 4v5h-5m-4 0H1v-5"/></svg>Fit</button>
-              <button class="step" aria-label="Zoom out" @click=${()=>this.zoomCenter(1/1.18)}>&minus;</button>
-              <button title="Actual size" @click=${()=>this.zoomCenter(1/this.zoom)}>${Math.round(this.zoom*100)}%</button>
-              <button class="step" aria-label="Zoom in" @click=${()=>this.zoomCenter(1.18)}>+</button>
+              <button @click=${this.viewport.fit} title="Fit graph"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M1 6V1h5m4 0h5v5m0 4v5h-5m-4 0H1v-5"/></svg>Fit</button>
+              <button class="step" aria-label="Zoom out" @click=${()=>this.viewport.zoomCenter(1/1.18)}>&minus;</button>
+              <button class="zoom-level" title="Actual size" @click=${()=>this.viewport.zoomCenter()}></button>
+              <button class="step" aria-label="Zoom in" @click=${()=>this.viewport.zoomCenter(1.18)}>+</button>
             </div>
           </div>
 

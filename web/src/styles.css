@@ -30,7 +30,6 @@ button.primary:not(:disabled):hover {background:#aaf3d7}
 }
 .topbar {background:#171a20;border-bottom:1px solid #ffffff0c;padding:0 17px;gap:6px}
 .brand {font-size:18px;font-weight:650;letter-spacing:-.65px;padding-right:18px}
-.brand svg {color:var(--accent)}
 .brand::after {content:'';width:1px;height:20px;margin-left:14px;background:var(--border)}
 .spacer {flex:1}
 .topbar button:not(.active),.topbar select,.panel-top button,.canvas-hud button,.preview-controls button:not(.active,.bg-choice) {
@@ -43,9 +42,10 @@ option {background:var(--panel)}
 .workspace.has-panel {grid-template-columns:minmax(0,1fr) min(412px,48vw)}
 .workspace.with-studio {grid-template-columns:minmax(0,1fr) min(752px,62vw)}
 .workspace:not(.has-panel) .sidebar {display:none}
-.canvas-wrap {position:relative;overflow:hidden;cursor:grab;user-select:none;
+.canvas-wrap {position:relative;overflow:hidden;cursor:grab;user-select:none;touch-action:pinch-zoom;
   background:radial-gradient(#ffffff0f .9px,transparent 1px) 0 0 /22px 22px,var(--page)}
 .canvas-wrap.dragging {cursor:grabbing}
+.canvas-wrap.dragging .canvas-stage {pointer-events:none}
 .canvas-stage,.wires-svg {position:absolute;top:0;left:0;transform-origin:0 0}
 .wires-svg {overflow:visible;pointer-events:none;z-index:1}
 .group-frame {position:absolute;border-radius:22px;border:1px solid;pointer-events:none}
@@ -85,6 +85,7 @@ option {background:var(--panel)}
 .canvas-hud {position:absolute;bottom:16px;left:16px;z-index:3;background:#1b2028f5;border:1px solid var(--border);
   padding:3px;gap:1px;box-shadow:0 4px 14px #0003;border-radius:12px}
 .canvas-hud button {min-width:30px;height:28px;padding:3px 8px;font-variant-numeric:tabular-nums}
+.canvas-hud .zoom-level {width:55px}
 .canvas-hud .step,.panel-top button {font-size:19px}
 .sidebar {min-width:0;display:flex;flex-direction:column;overflow:hidden;background:var(--panel);border-left:1px solid var(--border);container-type:inline-size}
 .panel-top {padding:14px 16px 12px 22px;justify-content:space-between;font-size:17px;letter-spacing:-.4px}
