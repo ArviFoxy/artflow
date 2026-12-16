@@ -501,7 +501,7 @@ export class ArtflowApp extends LitElement {
     return preview?.kind==='text' ? preview.text : undefined;
   }
 
-  private async executeNode(node:ResolvedNode,mode:'single'|'with_dependencies'){
+  private async executeNode(node:ResolvedNode){
     if(this.pendingRun || this.dirty || this.snapshot)return;
     const target={pipeline_id:this.selectedPipeline,node_id:node.id};
     const paid=node.execution_class==='provider';
@@ -521,7 +521,7 @@ export class ArtflowApp extends LitElement {
     this.pendingRun=target;
     this.runMessage='';
     try {
-      const run=await submitRun(send,target,mode,paid?{model:String(node.params.model),prompt:prompt!}:undefined);
+      const run=await submitRun(send,target,paid?{model:String(node.params.model),prompt:prompt!}:undefined);
       if(selected())this.runMessage=run.status==='succeeded'?'Run complete':run.nodes[node.id]?.error??run.status;
     }catch(error){
       if(selected())this.runMessage=String(error);
@@ -540,10 +540,7 @@ export class ArtflowApp extends LitElement {
     return html`
       ${paid ? html`<p class="billing">${!this.project?.paid_enabled?'Launch with a Gemini key to enable paid runs.':
         this.promptFor(node)===undefined?'Prompt unavailable. Check the connected text node.':'Each run sends one billable request to Google.'}</p>`:nothing}
-      <div class="actions">
-        <button class="primary" ?disabled=${disabled} @click=${()=>this.executeNode(node,'single')}>Run</button>
-        <button ?disabled=${disabled} @click=${()=>this.executeNode(node,'with_dependencies')}>Run with all dependencies</button>
-      </div>
+      <button class="primary run-node" ?disabled=${disabled} @click=${()=>this.executeNode(node)}>Run with all stale dependencies</button>
       ${running || waiting || this.runMessage ? html`<p role="status">${running?'Running...':waiting?'Preparing...':this.runMessage}</p>`:nothing}`;
   }
 

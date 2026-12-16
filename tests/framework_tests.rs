@@ -724,6 +724,12 @@ fn viewer_forces_only_requested_work_and_binds_confirmation_to_frozen_inputs() {
   let guide = tmp.path().join("emblem/guide.txt");
   let original = fs::read(&guide).unwrap();
   fs::write(&guide, "Changed").unwrap();
+  let refreshed = run("paint", Single, None).unwrap().0;
+  assert_eq!(refreshed.nodes["guide"].status, NodeStatus::Succeeded);
+  assert_eq!(refreshed.nodes["prompt"].status, NodeStatus::Succeeded);
+  assert_eq!(refreshed.nodes["finish"].status, NodeStatus::Cached);
+  assert_eq!(refreshed.nodes["source"].status, NodeStatus::Cached);
+  assert_eq!(refreshed.nodes["paint"].status, NodeStatus::Prepared);
   assert!(run("paint", Single, confirm).is_err());
   assert_eq!(fake.call_count(), 0);
   fs::write(&guide, original).unwrap();

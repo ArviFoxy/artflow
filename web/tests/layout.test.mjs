@@ -89,6 +89,17 @@ test('A revised prompt keeps the last paid image visible until a matching image 
 
 import {sameNode,submitRun} from '../src/execution.ts';
 import {createHash} from 'node:crypto';
+test('A local click requests only the selected node with cache reuse',async()=>{
+  const target={pipeline_id:'test',node_id:'thumb'};
+  const calls=[];
+  const result=await submitRun(async command=>{
+    calls.push(command);
+    return {run:'complete'};
+  },target);
+  assert.equal(result,'complete');
+  assert.deepEqual(calls,[{...target,mode:'single'}]);
+});
+
 test('A paid click uses the frozen receipt once and scopes activity to its own node',async()=>{
   const target={pipeline_id:'test',node_id:'paint'};
   const paid={model:'demo',prompt:'A still life'};
@@ -101,11 +112,11 @@ test('A paid click uses the frozen receipt once and scopes activity to its own n
   };
   assert.ok(!sameNode(target,'test','source'));
   assert.ok(!sameNode(target,'other','paint'));
-  assert.equal(await submitRun(send,target,'with_dependencies',paid),'complete');
-  assert.deepEqual(calls,[{...target,mode:'with_dependencies'},
+  assert.equal(await submitRun(send,target,paid),'complete');
+  assert.deepEqual(calls,[{...target,mode:'single'},
     {...target,mode:'single',prep_id:'receipt',request_digest:'digest'}]);
   for (const mismatch of [{...paid,prompt:'different'},{...paid,model:'different'},undefined]) {
-    await assert.rejects(submitRun(send,target,'single',mismatch));
+    await assert.rejects(submitRun(send,target,mismatch));
   }
   assert.equal(calls.filter(c=>c.prep_id).length,1);
 });

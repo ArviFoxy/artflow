@@ -1,9 +1,8 @@
 import type {PrepRecord,RunRecord} from './types';
 
 export interface RunTarget {pipeline_id:string; node_id:string}
-type Mode='single'|'with_dependencies';
 interface RunCommand extends RunTarget {
-  mode:Mode;
+  mode:'single';
   prep_id?:string;
   request_digest?:string;
 }
@@ -18,9 +17,11 @@ export function sameNode(target:RunTarget|null,pipeline:string,id:string){
  * Preparation is offline. The server consumes its receipt atomically and
  * rechecks the digest of every input. Never retry an ambiguous paid result.
  */
-export async function submitRun(send:SendRun,target:RunTarget,mode:Mode,
+export async function submitRun(send:SendRun,target:RunTarget,
   paid?:{model:string;prompt:string}):Promise<RunRecord>{
-  const first=await send({...target,mode});
+  // Force the selected node only. The engine refreshes missing or stale inputs.
+  const command:RunCommand={...target,mode:'single'};
+  const first=await send(command);
   if(!paid){
     if(first.preparation)throw Error('Node changed to a paid operation. Reload the graph.');
     return first.run;
@@ -32,6 +33,5 @@ export async function submitRun(send:SendRun,target:RunTarget,mode:Mode,
       prep.model!==paid.model || prep.prompt_sha256!==hash){
     throw Error('The model or prompt changed. Check the updated inputs and run again.');
   }
-  // Dependency refresh, if requested, was completed during preparation.
-  return (await send({...target,mode:'single',prep_id:prep.prep_id,request_digest:prep.request_digest})).run;
+  return (await send({...command,prep_id:prep.prep_id,request_digest:prep.request_digest})).run;
 }
