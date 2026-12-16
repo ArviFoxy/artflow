@@ -17,7 +17,7 @@ use std::sync::Arc;
 #[derive(Parser)]
 #[command(
   name = "artflow",
-  about = "Declarative, verifiable, read-only-observable art pipeline runner"
+  about = "Declarative art pipeline runner and viewer"
 )]
 struct Cli {
   /// Path to `artflow.yml` (defaults to auto-discovery from current directory).
@@ -76,10 +76,13 @@ enum Command {
     #[arg(long)]
     json: bool,
   },
-  /// Start the read-only ComfyUI-style web viewer on 127.0.0.1.
+  /// Start the Artflow web viewer on 127.0.0.1.
   View {
     #[arg(long, default_value_t = 8192)]
     port: u16,
+    /// Optional path to a temporary secret file containing the Gemini API key for UI-triggered paid runs.
+    #[arg(long)]
+    gemini_key_file: Option<PathBuf>,
   },
   /// Freeze local inputs for a paid provider target (agent-safe, zero network calls).
   Prepare {
@@ -348,8 +351,25 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
         return Err(ArtflowError::Other(format!("No run or attempt found for `{id}`")));
       }
     }
-    Command::View { port } => {
-      serve_viewer(&project, registry, store, port)?;
+    Command::View {
+      port,
+      gemini_key_file,
+    } => {
+      let api_key = match gemini_key_file {
+        Some(path) => {
+          let raw = std::fs::read_to_string(&path).map_err(|e| ArtflowError::io(&path, e))?;
+          let trimmed = raw.trim().to_string();
+          if trimmed.is_empty() {
+            return Err(ArtflowError::PaidBlocked(format!(
+              "Gemini key file `{}` is empty",
+              path.display()
+            )));
+          }
+          Some(trimmed)
+        }
+        None => None,
+      };
+      serve_viewer(&project, registry, store, port, api_key)?;
     }
     Command::Prepare {
       target,
@@ -403,7 +423,7 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
         require_tty: true,
         hourly_limit: default_hourly_limit(),
       };
-      let adapter = GoogleProvider;
+      let adapter = GoogleProvider::new();
       let attempt = generate_paid_target(&project, &registry, &store, &target, &opts, &adapter)?;
       println!(
         "Attempt {} finalized with outcome `{:?}`",

@@ -1,11 +1,11 @@
 # Artflow design
 
-Artflow is a lightweight declarative art pipeline framework (Rust engine + CLI, read-only Lit/TypeScript web viewer). Recipes live in Git, execution is deterministic and inspectable node-by-node on a live ComfyUI-style canvas, and shortcuts that bypass the pipeline are mechanically blocked.
+Artflow is a lightweight declarative art pipeline framework (Rust engine + CLI, Lit/TypeScript web viewer). Recipes live in Git, execution is deterministic and inspectable node-by-node on a live ComfyUI-style canvas, and shortcuts that bypass the pipeline are mechanically blocked.
 
 ## Core principles
 
 1. **The graph is the only reality.** Every art asset, intermediate preview, and comparison sheet is produced by running a checked-out YAML pipeline through `artflow`. There is no editable browser copy, no second workflow file, and no hidden script path.
-2. **Observe every step live.** A read-only web UI displays the node-and-wire graph with inline thumbnails on every image node, live execution status, change badges, and full run history—including dirty exploratory runs.
+2. **Observe every step live.** The web UI displays the node-and-wire graph with inline thumbnails on every image node, live execution status, highlighted connections, and full run history—including dirty exploratory runs.
 3. **Mechanically block shortcuts.** Enforcement relies on build gates, credential isolation, restricted node APIs, and dependency checks—not polite conventions.
 4. **Stay lean.** Prefer plain immutable files on disk, flat YAML, and a small crate footprint over heavy database or macro infrastructure.
 
@@ -17,7 +17,7 @@ Artflow is a lightweight declarative art pipeline framework (Rust engine + CLI, 
 | Which paid sample did we pick? | Per-pipeline lockfile (`artflow.lock`) in Git mapping a target to an immutable archived original by SHA-256 |
 | What happened? | Immutable run JSON records, paid attempt receipts, and an append-only event log |
 | What can be reused? | Content-addressed blob cache on disk (disposable for local nodes, permanent for paid attempts) |
-| What is on screen? | Read-only live view of the exact graph, blobs, and run log written by the Rust engine |
+| What is on screen? | Live view of the exact graph, blobs, and run log written by the Rust engine |
 
 A fresh checkout with its tracked binary inputs must rebuild every published asset completely offline. Because hosted image models are non-deterministic, **reproducing a paid node means replaying its exact pinned original bytes from Git**.
 
@@ -34,15 +34,15 @@ AI coding agents naturally try to cut corners: patching PNGs directly, writing t
    - Every Artflow-owned output directory is declared in the project manifest.
    - `artflow verify --locked --offline` runs inside the game's test suite and pre-commit check. It rebuilds every owned target offline from the declarative YAML + pinned originals and compares byte-for-byte SHA-256 against the files in `assets/`.
    - Any hand-edited PNG, one-off script output, missing lockfile pin, or unexpected extra file in an owned directory fails verification immediately.
-3. **Paid generation is isolated behind a human-only boundary.**
+3. **Paid generation requires a separate confirmation.**
    - Provider API keys must **not** be exposed in the default shell environment inherited by AI agents.
-   - `artflow prepare` requires no key: agents can run it freely to build local inputs, freeze the exact request payload and preview thumbnails, and surface a **"Ready to generate"** card on the UI canvas.
+   - `artflow prepare` requires no key: agents can run it freely to build local inputs, freeze the exact request payload and preview thumbnails, and print the CLI confirmation command.
    - `artflow generate` requires: explicit `--allow-paid-generation --prep <id> --request <digest> --max-requests 1`, a real interactive terminal (`stdin` TTY / Windows console check, rejecting piped subprocesses), and credentials loaded from an interactive OS prompt or human-only terminal session.
    - A local hourly call-count fuse blocks runaway scripts even if invoked interactively.
 4. **No invisible work or silent code hacks.**
    - Every `artflow` run—including uncommitted exploratory runs—is logged to the shared run store, streamed live to the open UI, and prints a direct run URL (`http://127.0.0.1:<port>/runs/<run-id>`).
    - Dirty runs are first-class in the UI timeline, carrying the exact diff of modified YAML/prompt inputs.
-   - Whenever compiled Rust node code differs from `HEAD`, the engine stamps the run and affected node cards with a prominent **`NODE CODE CHANGED`** badge (separate from **`RECIPE CHANGED`**), so code edits cannot masquerade as data tweaks.
+   - Node metadata records implementation changes. Yellow connections highlight changed inputs.
    - CLI `build`, `inspect`, and `diff --sheet` emit materialized preview PNG paths and quantitative metrics directly, eliminating any excuse for agents to write ad-hoc Python comparison scripts.
 
 ## Repository and workspace boundary
@@ -60,8 +60,8 @@ artflow/
     nodes/                 generic nodes (load_png, load_text, load_yaml, concat_text, resize, grid, diff)
     provider/              allowlisted HTTP image-generation adapter (dispatch only)
     cli.rs                 shared CLI runner: artflow::run_cli(registry)
-    viewer.rs              read-only loopback HTTP + SSE server serving bundled web UI
-  web/                     Lit + TypeScript read-only ComfyUI-style node canvas
+    viewer.rs              loopback HTTP + SSE server serving bundled web UI
+  web/                     Lit + TypeScript node canvas
   examples/                small offline fixture pipeline with no host dependencies
 ```
 
@@ -155,7 +155,7 @@ artflow build <target> [--json]         run local nodes, log run, materialize pr
 artflow diff <run-a> <run-b> [--sheet]  compare parameters, metrics, and images; --sheet writes a side-by-side + diff PNG
 artflow history [pipeline]              list runs and paid attempts (including dirty, failed, and unknown outcomes)
 artflow inspect <run-or-attempt>        print full provenance, inputs, metrics, and materialized file paths
-artflow view [--port <n>]               start read-only loopback UI showing all runs and live SSE updates
+artflow view [--port <n>] [--gemini-key-file <path>]               start loopback UI showing all runs and live SSE updates
 
 # Paid path (prepare = agent-safe; generate = human-only)
 artflow prepare <target>
@@ -169,27 +169,22 @@ artflow verify --locked --offline       rebuild every owned target offline and v
 - **Materialized previews for AI inspection:** `build` and `diff --sheet` mirror target outputs into a gitignored `.artflow/out/` directory inside the active worktree (and return absolute paths in `--json`) so agents can inspect rendered PNGs directly and embed them in chat without touching internal CAS directories or bypassing Artflow.
 - **Paid dispatch safety:** `generate` always dispatches at most one concrete request, writes the `attempts/<id>.json` intent durably *before* sending, performs zero automatic retries, records raw response bytes even on validation failure, and marks timeouts/crashes as `outcome: unknown` rather than guessing.
 
-## Read-only ComfyUI-style viewer
+## Viewer and execution
 
-`artflow view` binds to `127.0.0.1` (picking a free port if the default is taken), rejects all non-GET requests and foreign `Origin` headers, and serves a bundled Lit + TypeScript SPA directly from the Rust engine's query layer. It never parses YAML and never mutates pipeline files.
+The Lit viewer reads the resolved graph from Rust. Edit the YAML in Git. The canvas has no independent copy of the recipe. Set `hidden: true` on a node to collapse it by default. The eye reveals the intermediate steps. Dotted connections represent paths through hidden nodes. ELK arranges the group interiors, then routes between frames at their exact boundary ports.
 
-- **Centerpiece: live node-and-wire graph canvas**
-  - Pan/zoom DAG canvas with auto-laid-out node cards, color-coded typed sockets, and curved wires.
-  - **Inline thumbnails directly on every image-producing node** (depth, normals, shaded sprite, ordered art references, preview sheet, paid output) so every intermediate step is visually inspectable.
-  - **Live SSE execution states** as the CLI runs: `cached`, `running` (with elapsed ms), `failed`, `blocked`, or `prepared` (awaiting human generation).
-  - **Change badges directly on nodes:** `Δ palette.yml`, `Δ paint.txt`, or a high-contrast **`NODE CODE CHANGED`** banner whenever compiled node code differs from `HEAD`.
-  - Header clearly displays the active **worktree path, branch, commit, and dirty status** so multiple worktrees are never confused.
-- **Inspection drawer & comparison tools**
-  - Clicking any node opens full-resolution preview (fit, true 1:1 pixel size, integer zoom, checkerboard/dark/light alpha), structured metrics, exact prompt/parameter diffs, and side-by-side / swipe / amplified pixel-diff comparison against any prior run or pinned version.
-- **Run & attempt history rail**
-  - Chronological timeline of every run and paid attempt (including dirty experiments, failures, unknown outcomes, and pinned choices) with stable deep-link URLs (`/runs/<id>`, `/attempts/<id>`).
+Select a node for its output and metadata. **Run** executes that node and reuses cached dependencies where possible. **Run with all dependencies** recomputes the local ancestor graph. Both modes use the CLI engine. Upstream paid nodes require a matching pin. A saved run shows its own graph and recorded outputs. Return to live mode to run a node.
+
+The viewer binds to IPv4 loopback. Only `POST /api/v1/run` can initiate runs. It requires a matching loopback origin and a launch-specific session token. The server reads the optional Gemini key file once. The browser receives only a capability flag. Selecting a provider prepares the ordered inputs and prompt for review. Explicit confirmation rechecks the request digest, consumes the preparation once and archives the attempt under the same hourly limit as the CLI.
+
+These checks prevent accidental requests and cross-origin browser submissions. A process running as the same user can obtain the viewer token. Leave the key file option off when running untrusted automation. Keep the credential outside the repository.
 
 ## Delivery slices and deferred scope
 
 Build in tight, verifiable increments:
 
 1. **Core engine, CAS store, and CLI (`check`, `plan`, `build`, `diff --sheet`, `verify`):** Offline fixture + molecular local pipeline running deterministically with materialized previews, quantitative metrics, and `cargo test` ownership enforcement.
-2. **Read-only ComfyUI-style Lit viewer:** Live SSE node canvas with inline per-node thumbnails, change/code-modified badges, inspector drawer, and run history rail.
+2. **Lit viewer:** Live SSE node canvas with inline per-node thumbnails, highlighted changes, inspector drawer, and run history rail.
 3. **Human-gated paid protocol and lockfile pinning:** `prepare`, interactive TTY + credential-isolated `generate`, durable `attempts/` archive, `pin`, and `export --locked`, verified end-to-end against a fake adapter (timeout, crash, duplicate prep, dirty-to-clean pin, redaction, hourly cap).
 4. **Live Google provider adapter:** Fixture-tested serialization/decoding; any live paid call remains a manual user action.
 

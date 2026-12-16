@@ -61,7 +61,7 @@ pub fn freeze_provider_request(
     .params
     .get("model")
     .and_then(serde_json::Value::as_str)
-    .unwrap_or("gemini-3.1-flash-image-preview")
+    .ok_or_else(|| ArtflowError::PaidBlocked("An explicit Gemini model is required".into()))?
     .to_string();
   let endpoint = google::endpoint_for_model(&model)?;
   let prompt_sha256 = sha256_hex(prompt_text.as_bytes());

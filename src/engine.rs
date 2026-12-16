@@ -415,12 +415,46 @@ pub fn build_target(
   selector: &str,
   opts: &BuildOptions,
 ) -> Result<(RunRecord, BTreeMap<(String, String), Value>)> {
+  let (run, values, _) = execute_graph(project, registry, store, selector, opts, None, None)?;
+  Ok((run, values))
+}
+
+fn execute_graph(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+  selector: &str,
+  opts: &BuildOptions,
+  selected: Option<&str>,
+  dispatch: Option<(&GenerateOptions, &dyn ProviderAdapter)>,
+) -> Result<(
+  RunRecord,
+  BTreeMap<(String, String), Value>,
+  Option<AttemptRecord>,
+)> {
+  let mut paid_attempt = None;
   let (pipeline_id, target_name) = parse_target_selector(selector)?;
   let pipeline = project
     .pipelines
     .get(pipeline_id)
     .ok_or_else(|| ArtflowError::Other(format!("Pipeline `{pipeline_id}` not found")))?;
-  let (target_ref, ordered) = pipeline.ancestors_for_target(target_name)?;
+  let (target_ref, ordered) =
+    if let Some(id) = selected.filter(|_| !pipeline.targets.contains_key(target_name)) {
+      let ordered = pipeline.ancestors_for_node(id)?;
+      let output = pipeline.nodes[id]
+        .outputs
+        .first()
+        .ok_or_else(|| ArtflowError::Other(format!("Node {id} has no output")))?;
+      (
+        crate::graph::SocketRef {
+          node: id.into(),
+          socket: output.name.clone(),
+        },
+        ordered,
+      )
+    } else {
+      pipeline.ancestors_for_target(target_name)?
+    };
   let provenance = collect_git_provenance(&project.repo_root);
   let prev_run = store.latest_run(pipeline_id, Some(target_name))?;
   let lock = load_lockfile(pipeline)?;
@@ -451,6 +485,7 @@ pub fn build_target(
 
   for node_id in &ordered {
     let node = &pipeline.nodes[node_id];
+    let force_run = opts.no_cache || selected == Some(node_id.as_str());
     let t0 = Instant::now();
 
     // Check if any direct upstream failed or was blocked.
@@ -518,7 +553,7 @@ pub fn build_target(
           let wk = compute_local_work_key(node, &BTreeMap::new(), Some(&loader_digest))?;
           let reasons =
             diff_reasons_against_previous(node, &wk, prev_run.as_ref(), &changed_up, false);
-          let cached = !opts.no_cache && store.get_work(&wk)?.is_some();
+          let cached = !force_run && store.get_work(&wk)?.is_some();
           let mut stored_outputs = BTreeMap::new();
           for (sock, val) in out.values {
             let meta = store.store_value(&val)?;
@@ -638,7 +673,7 @@ pub fn build_target(
           provenance.node_code_changed,
         );
 
-        let cached_entry = if !opts.no_cache {
+        let cached_entry = if !force_run {
           store.get_work(&wk)?
         } else {
           None
@@ -770,7 +805,105 @@ pub fn build_target(
           .values()
           .find(|p| p.node == *node_id && p.request_digest == frozen.request_digest);
 
-        if let Some(pin) = matching_pin {
+        if let Some((options, adapter)) = dispatch.filter(|_| selected == Some(node_id.as_str())) {
+          if frozen.request_digest != options.expected_request_digest {
+            let _ = store.append_event(
+              "node_finished",
+              pipeline_id,
+              Some(&run_id),
+              Some(node_id),
+              json!({"status":"failed"}),
+            );
+            return Err(ArtflowError::PaidBlocked(
+              "The inputs changed. Review the updated request before confirming.".into(),
+            ));
+          }
+          let att = dispatch_prepared_request(
+            project,
+            store,
+            &frozen,
+            provenance.clone(),
+            &run_id,
+            options,
+            adapter,
+          )?;
+          let mut outputs = BTreeMap::new();
+          let mut preview = None;
+          let status = if att.outcome == AttemptOutcome::Succeeded {
+            if let Some(h) = &att.output_png_sha256 {
+              let bytes = store.get_blob(h)?;
+              let img = ImageData::decode_png(&bytes)?;
+              let meta = StoredValueMeta::Image {
+                png_sha256: h.clone(),
+                width: img.width,
+                height: img.height,
+                color_space: img.color_space,
+                alpha: img.alpha,
+              };
+              live_values.insert((node_id.clone(), "rgba".into()), Value::Image(img));
+              live_metas.insert((node_id.clone(), "rgba".into()), meta.clone());
+              outputs.insert("rgba".into(), meta);
+              preview = Some(h.clone());
+            }
+            NodeStatus::Succeeded
+          } else {
+            failed_or_blocked = true;
+            overall_status = "failed".into();
+            NodeStatus::Failed
+          };
+          let mut metrics = BTreeMap::new();
+          metrics.insert("attempt_id".into(), json!(att.attempt_id));
+          metrics.insert("model".into(), json!(att.model));
+          let rec = NodeRunRecord {
+            node_id: node_id.clone(),
+            uses: node.uses.clone(),
+            status,
+            work_key: frozen.request_digest.clone(),
+            request_digest: Some(frozen.request_digest),
+            change_reasons: vec![format!("paid attempt {}", att.attempt_id)],
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            outputs,
+            preview_png_sha256: preview.clone(),
+            metrics,
+            diagnostics: vec![],
+            error: att.error.clone(),
+          };
+          let _ = store.append_event(
+            "node_finished",
+            pipeline_id,
+            Some(&run_id),
+            Some(node_id),
+            json!({ "status": rec.status, "preview_png_sha256": preview }),
+          );
+          paid_attempt = Some(att);
+          node_records.insert(node_id.clone(), rec);
+        } else if selected == Some(node_id.as_str()) {
+          overall_status = "prepared".into();
+          node_records.insert(
+            node_id.clone(),
+            NodeRunRecord {
+              node_id: node_id.clone(),
+              uses: node.uses.clone(),
+              status: NodeStatus::Prepared,
+              work_key: frozen.request_digest.clone(),
+              request_digest: Some(frozen.request_digest),
+              elapsed_ms: t0.elapsed().as_millis() as u64,
+              change_reasons: vec![],
+              outputs: BTreeMap::new(),
+              preview_png_sha256: None,
+              metrics: BTreeMap::new(),
+              diagnostics: vec![],
+              error: None,
+            },
+          );
+          let _ = store.append_event(
+            "node_finished",
+            pipeline_id,
+            Some(&run_id),
+            Some(node_id),
+            json!({"status":"prepared"}),
+          );
+        } else if let Some(pin) = matching_pin {
           let png_bytes = read_verified_original(pipeline, pin)?;
           let img = ImageData::decode_png(&png_bytes)?;
           let blob_sha = store.put_blob(&png_bytes)?;
@@ -914,7 +1047,7 @@ pub fn build_target(
     }),
   );
 
-  Ok((run, live_values))
+  Ok((run, live_values, paid_attempt))
 }
 
 fn freeze_provider_from_live(
@@ -1000,6 +1133,18 @@ pub fn prepare_paid_target(
   }
 
   let frozen = freeze_provider_from_live(target_node, &live_values)?;
+  let prep = record_preparation(store, &run, target_node, &frozen)?;
+  Ok((prep, frozen))
+}
+
+fn record_preparation(
+  store: &Store,
+  run: &RunRecord,
+  target_node: &ResolvedNode,
+  frozen: &FrozenProviderRequest,
+) -> Result<PrepRecord> {
+  let pipeline_id = &run.pipeline_id;
+  let target_name = &run.target;
   // Store prompt and every input PNG in CAS so the UI can display thumbnails on the prep card.
   let _ = store.put_blob(frozen.prompt_text.as_bytes())?;
   for png in &frozen.input_pngs {
@@ -1020,7 +1165,7 @@ pub fn prepare_paid_target(
   let prep = PrepRecord {
     prep_id: prep_id.clone(),
     confirm_code,
-    project_id: project.manifest.project_id.clone(),
+    project_id: run.project_id.clone(),
     pipeline_id: pipeline_id.to_string(),
     target: target_name.to_string(),
     node_id: target_node.id.clone(),
@@ -1055,7 +1200,7 @@ pub fn prepare_paid_target(
     }),
   );
 
-  Ok((prep, frozen))
+  Ok(prep)
 }
 
 /// Executes a single prepared paid generation with all guardrails enforced.
@@ -1431,4 +1576,91 @@ pub fn diff_runs(
 
 pub fn default_hourly_limit() -> usize {
   DEFAULT_HOURLY_CALL_LIMIT
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeRunMode {
+  /// Reuses cached upstream dependencies (computing any missing ones) and forces fresh execution of the selected node.
+  Single,
+  /// Forces fresh execution of the selected node and all of its upstream ancestors.
+  WithDependencies,
+}
+
+/// The first paid click only prepares a request. Confirmation must name that
+/// exact node and digest. Upstream providers can only replay a pin.
+pub fn run_node_from_ui(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+  pipeline_id: &str,
+  node_id: &str,
+  mode: NodeRunMode,
+  confirmation: Option<(&str, &str)>,
+  provider_adapter: Option<&dyn ProviderAdapter>,
+) -> Result<(RunRecord, Option<PrepRecord>, Option<AttemptRecord>)> {
+  let pipeline = project
+    .pipelines
+    .get(pipeline_id)
+    .ok_or_else(|| ArtflowError::Other("Unknown pipeline".into()))?;
+  let node = pipeline
+    .nodes
+    .get(node_id)
+    .ok_or_else(|| ArtflowError::Other("Unknown node".into()))?;
+  let paid = node.execution_class == ExecutionClass::Provider;
+  if paid && provider_adapter.is_none() {
+    return Err(ArtflowError::PaidBlocked(
+      "Start the viewer with --gemini-key-file to enable paid runs".into(),
+    ));
+  }
+  let options = if let Some((id, digest)) = confirmation {
+    if !paid
+      || !store.list_open_preps(Some(pipeline_id))?.iter().any(|p| {
+        p.prep_id == id
+          && p.node_id == node_id
+          && p.project_id == project.manifest.project_id
+          && p.request_digest == digest
+          && p.worktree == clean_display_path(&project.repo_root)
+      })
+    {
+      return Err(ArtflowError::PaidBlocked(
+        "This request has changed or was already used. Prepare it again.".into(),
+      ));
+    }
+    Some(GenerateOptions {
+      allow_paid_generation: true,
+      prep_id: id.into(),
+      expected_request_digest: digest.into(),
+      max_requests: 1,
+      require_tty: false,
+      hourly_limit: DEFAULT_HOURLY_CALL_LIMIT,
+    })
+  } else {
+    None
+  };
+  let label = pipeline
+    .targets
+    .iter()
+    .find(|(_, socket)| socket.node == node_id)
+    .map(|(name, _)| name.clone())
+    .unwrap_or_else(|| format!("node:{node_id}"));
+  let (run, values, attempt) = execute_graph(
+    project,
+    registry,
+    store,
+    &format!("{pipeline_id}:{label}"),
+    &BuildOptions {
+      no_cache: mode == NodeRunMode::WithDependencies,
+      materialize: false,
+    },
+    Some(node_id),
+    options.as_ref().zip(provider_adapter),
+  )?;
+  let prep = if paid && confirmation.is_none() {
+    let frozen = freeze_provider_from_live(node, &values)?;
+    Some(record_preparation(store, &run, node, &frozen)?)
+  } else {
+    None
+  };
+  Ok((run, prep, attempt))
 }

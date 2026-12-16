@@ -10,6 +10,7 @@ import {
 import type {
   AttemptRecord,
   NodeRunRecord,
+  ContentPreview,
   PrepRecord,
   ProjectPayload,
   ResolvedNode,
@@ -51,7 +52,7 @@ export class ArtflowApp extends LitElement {
   @state() private selectedPipeline = '';
   @state() private runs: RunRecord[] = [];
   @state() private attempts: AttemptRecord[] = [];
-  @state() private preps: PrepRecord[] = [];
+  @state() private snapshot: Record<string,ContentPreview> | null = null;
   @state() private activeRunId: string | null = null;
   @state() private selectedNodeId: string | null = null;
   @state() private sidebarTab: 'inspector' | 'history' = 'inspector';
@@ -80,7 +81,8 @@ export class ArtflowApp extends LitElement {
 
   private sse: EventSource | null = null;
   private onKeyDownBound = (e: KeyboardEvent) => {
-    if (e.key === 'Escape' && this.selectedNodeId) {
+    if (e.key === 'Escape') {
+      this.sidebarTab = 'inspector';
       this.selectedNodeId = null;
     }
   };
@@ -98,13 +100,15 @@ export class ArtflowApp extends LitElement {
     this.sse?.close();
   }
 
+  private refreshId = 0;
   private async loadAll() {
-    const [projRes, runsRes, attRes, prepRes] = await Promise.all([
+    const id = ++this.refreshId;
+    const [projRes, runsRes, attRes] = await Promise.all([
       fetch('/api/v1/project'),
       fetch('/api/v1/runs'),
       fetch('/api/v1/attempts'),
-      fetch('/api/v1/preps'),
     ]);
+    if (id !== this.refreshId) return;
     if (projRes.ok) {
       this.project = (await projRes.json()) as ProjectPayload;
       const ids = Object.keys(this.project.pipelines);
@@ -120,18 +124,12 @@ export class ArtflowApp extends LitElement {
       const data = (await attRes.json()) as { attempts: AttemptRecord[] };
       this.attempts = data.attempts;
     }
-    if (prepRes.ok) {
-      const data = (await prepRes.json()) as { preps: PrepRecord[] };
-      this.preps = data.preps;
-    }
-
     const path = window.location.pathname;
     const runMatch = path.match(/^\/runs\/([^/]+)/);
     if (runMatch && !this.activeRunId) {
       const found = this.runs.find((r) => r.run_id.startsWith(runMatch[1]));
       if (found) {
-        this.activeRunId = found.run_id;
-        this.selectedPipeline = found.pipeline_id;
+        await this.selectRun(found);
       }
     }
     if (!this.activeRunId && this.runs.length > 0) {
@@ -193,6 +191,7 @@ export class ArtflowApp extends LitElement {
   }
 
   private handleEvent(ev: StoreEvent) {
+    if (ev.pipeline_id !== this.selectedPipeline) return;
     if (ev.kind === 'node_started' && ev.node_id) {
       const next = new Set(this.runningNodes);
       next.add(ev.node_id);
@@ -202,13 +201,13 @@ export class ArtflowApp extends LitElement {
       next.delete(ev.node_id);
       this.runningNodes = next;
     } else if (
-      ev.kind === 'run_finished' ||
+      ev.kind === 'run_finished' || ev.kind === 'run_failed' ||
       ev.kind === 'prep_created' ||
       ev.kind === 'attempt_finalized' ||
       ev.kind === 'pin_updated'
     ) {
       this.runningNodes = new Set();
-      if (ev.kind === 'run_finished' && ev.run_id) {
+      if (!this.isHistoricalRun() && ev.kind === 'run_finished' && ev.run_id) {
         this.activeRunId = ev.run_id;
       }
       void this.loadAll();
@@ -221,44 +220,31 @@ export class ArtflowApp extends LitElement {
   }
 
   private isHistoricalRun(): boolean {
-    const run = this.activeRun();
-    if (!run) return false;
-    const latest = this.runs.find((r) => r.pipeline_id === run.pipeline_id);
-    return latest !== undefined && latest.run_id !== run.run_id;
+    return this.snapshot !== null;
   }
 
   private activePipelineGraph(): ResolvedPipeline | null {
-    const run = this.activeRun();
-    const livePipe = this.project?.pipelines[this.selectedPipeline] ?? null;
-    if (run && run.pipeline_id === this.selectedPipeline) {
-      // Carry over display-only group/hidden metadata from live YAML when inspecting older runs.
-      if (livePipe) {
-        const mergedNodes: Record<string, ResolvedNode> = {};
-        for (const [id, n] of Object.entries(run.graph.nodes)) {
-          const live = livePipe.nodes[id];
-          mergedNodes[id] = live
-            ? {
-                ...n,
-                group: live.group,
-                hidden: live.hidden,
-              }
-            : n;
-        }
-        return { ...run.graph, groups: livePipe.groups, nodes: mergedNodes };
-      }
-      return run.graph;
-    }
-    return livePipe;
+    if (this.snapshot) return this.activeRun()?.graph ?? null;
+    return this.project?.pipelines[this.selectedPipeline] ?? null;
   }
 
-  private selectRun(run: RunRecord) {
+  private async selectRun(run: RunRecord, live = false) {
+    this.layout = null;
     this.activeRunId = run.run_id;
     this.selectedPipeline = run.pipeline_id;
+    this.selectedNodeId = null;
+    this.confirmation = null;
     this.compareRunId = '';
     this.diffSheetSha = null;
     this.diffMetrics = null;
-    window.history.replaceState({}, '', `/runs/${run.run_id}`);
-    void this.recomputeLayout(false);
+    this.snapshot = live ? null : {};
+    window.history.replaceState({}, '', live ? '/' : `/runs/${run.run_id}`);
+    if (!live) {
+      const detail = await fetch(`/api/v1/runs/${encodeURIComponent(run.run_id)}`).then(r=>r.json());
+      if (this.activeRunId !== run.run_id || !this.snapshot) return;
+      this.snapshot = detail.node_previews ?? {};
+    }
+    await this.recomputeLayout(true);
   }
 
   private async runComparison(otherRunId: string) {
@@ -281,12 +267,13 @@ export class ArtflowApp extends LitElement {
   }
 
   private nodePreviewUrl(node: ResolvedNode, rec: NodeRunRecord | undefined): string | null {
+    if (!this.snapshot && node.uses === 'core.load_png@1') {
+      return `/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(node.id)}/source-png`;
+    }
     if (rec?.preview_png_sha256) {
       return `/api/v1/blobs/${rec.preview_png_sha256}/png`;
     }
-    if (node.uses === 'core.load_png@1' && this.selectedPipeline) {
-      return `/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(node.id)}/source-png`;
-    }
+    if (this.snapshot || rec || node.execution_class === 'provider') return null;
     for (const r of this.runs) {
       if (r.pipeline_id === this.selectedPipeline) {
         const hit = r.nodes[node.id]?.preview_png_sha256;
@@ -296,35 +283,34 @@ export class ArtflowApp extends LitElement {
     return null;
   }
 
-  private nodeColorSwatch(node: ResolvedNode, run: RunRecord | null): string | null {
-    // Check if downstream shade node reported `base_color` or if this loader node has a hex color.
-    if (node.uses !== 'core.load_yaml@1') return null;
-    const key = node.params['key'];
-    if (typeof key !== 'string') return null;
-    const pipe = this.activePipelineGraph();
-    if (!pipe || !run) return null;
-    for (const edge of pipe.edges) {
-      if (edge.from_node === node.id) {
-        const bc = run.nodes[edge.to_node]?.metrics['base_color'];
-        if (typeof bc === 'string' && bc.startsWith('#')) return bc;
-      }
+  private content(node: ResolvedNode) {
+    if (this.snapshot) return this.snapshot[node.id];
+    return this.project?.node_previews?.[this.selectedPipeline]?.[node.id];
+  }
+
+  private renderContent(node: ResolvedNode) {
+    const preview = this.content(node);
+    if (!preview) return nothing;
+    if (preview.kind === 'color') {
+      return html`<div class="swatch-bar" style="background:${preview.hex}">${preview.hex}</div>`;
     }
-    return null;
+    return html`<pre class="node-content ${preview.kind}" tabindex="0"
+      @wheel=${(event: WheelEvent) => {
+        const el = event.currentTarget as HTMLElement;
+        if (el.scrollHeight > el.clientHeight && !event.ctrlKey) event.stopPropagation();
+      }}>${preview.text}</pre>`;
   }
 
   private estimateNodeSize(node: ResolvedNode, run: RunRecord | null): NodeSize {
     const rec = run?.nodes[node.id];
     const hasImg = this.nodePreviewUrl(node, rec) !== null;
-    const openPrep = this.preps.find(
-      (p) => p.pipeline_id === this.selectedPipeline && p.node_id === node.id
-    );
-    const hasSwatch = this.nodeColorSwatch(node, run) !== null;
+    const content = this.content(node);
     const isWide =
       node.uses === 'image.grid@1' ||
       node.uses === 'image.scale_sheet@1' ||
       node.uses === 'image.diff@1';
     const isRef = node.uses === 'core.load_png@1';
-    const w = isWide ? WIDE_CARD_W : isRef ? 168 : BASE_CARD_W;
+    const w = isWide ? WIDE_CARD_W : isRef ? 156 : content?.kind === 'text' ? 300 : BASE_CARD_W;
     const sockRows = Math.max(node.inputs.length, node.outputs.length, 1);
     const headerAndSocks = 28 + 10 + sockRows * 19;
     let thumbH = 0;
@@ -332,17 +318,19 @@ export class ArtflowApp extends LitElement {
       if (isWide) {
         thumbH = 248;
       } else if (isRef) {
-        thumbH = 132;
+        thumbH = 106;
       } else if (node.uses === 'image.resize@1') {
         thumbH = 104;
       } else {
-        thumbH = 176;
+        thumbH = 150;
       }
     }
     let extra = 0;
     if (hasImg) extra += thumbH + 8;
-    if (hasSwatch) extra += 26;
-    if (openPrep) extra += 82;
+    if (content?.kind === 'color') extra += 30;
+    if (content?.kind === 'text') extra += 168;
+    if (content?.kind === 'yaml') extra += content.text.split('\n').length * 19 + 16;
+    if (node.execution_class === 'provider') extra += 36;
     return { w, h: headerAndSocks + extra, thumbH };
   }
 
@@ -365,7 +353,7 @@ export class ArtflowApp extends LitElement {
   }
 
   private onCanvasMouseDown(e: MouseEvent) {
-    if ((e.target as HTMLElement).closest('.node-card')) return;
+    if ((e.target as HTMLElement).closest('.node-card, .canvas-hud')) return;
     this.dragging = true;
     this.pointerDownX = e.clientX;
     this.pointerDownY = e.clientY;
@@ -385,6 +373,7 @@ export class ArtflowApp extends LitElement {
     const moved = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
     if (moved < 5 && !(e.target as HTMLElement).closest('.node-card') && !(e.target as HTMLElement).closest('.canvas-hud')) {
       this.selectedNodeId = null;
+      this.sidebarTab = "inspector";
     }
   }
 
@@ -420,11 +409,13 @@ export class ArtflowApp extends LitElement {
         ${layout.edges.map(({ edge, pathD, composed, viaHidden }) => {
           if (!pathD) return nothing;
           // Color edges yellow when the upstream producer (or any hidden node along the composed path) changed!
+          const changed = (id:string) => run?.nodes[id]?.change_reasons.some(reason =>
+            reason.startsWith('changed') || reason.startsWith('upstream changed'));
           const fromRec = run?.nodes[edge.from_node];
-          const hiddenChanged = viaHidden.some((h) => run?.nodes[h]?.status === 'succeeded');
+          const hiddenChanged = viaHidden.some(changed);
           const hiddenFailed = viaHidden.some((h) => run?.nodes[h]?.status === 'failed');
-          const edgeChanged = fromRec?.status === 'succeeded' || hiddenChanged;
-          const color = hiddenFailed
+          const edgeChanged = changed(edge.from_node) || hiddenChanged;
+          const color = hiddenFailed || fromRec?.status === 'failed'
             ? '#ef4444'
             : edgeChanged
               ? '#facc15'
@@ -450,15 +441,7 @@ export class ArtflowApp extends LitElement {
     if (!rect) return nothing;
     const rec = run?.nodes[node.id];
     const isRunning = this.runningNodes.has(node.id);
-    const openPrep = this.preps.find(
-      (p) => p.pipeline_id === this.selectedPipeline && p.node_id === node.id
-    );
-    const status = isRunning
-      ? 'running'
-      : openPrep && (!rec || rec.status === 'blocked')
-        ? 'prepared'
-        : rec?.status ?? 'idle';
-
+    const status = isRunning && !this.snapshot ? 'running' : rec?.status ?? 'idle';
     const selected = this.selectedNodeId === node.id;
     const isChangedRoot =
       rec?.status === 'succeeded' &&
@@ -466,15 +449,15 @@ export class ArtflowApp extends LitElement {
       (rec.change_reasons ?? []).some((r) => r.startsWith('changed'));
     const catClass = `cat-${node.category.toLowerCase()}`;
     const previewUrl = this.nodePreviewUrl(node, rec);
-    const swatch = this.nodeColorSwatch(node, run);
+
 
     return html`
       <div
         class="node-card status-${status} ${selected ? 'selected' : ''} ${isChangedRoot ? 'changed-root' : ''} ${node.hidden ? 'hidden-node-revealed' : ''}"
-        style="left:${rect.x}px; top:${rect.y}px; width:${rect.w}px;"
+        data-node=${node.id} style="left:${rect.x}px; top:${rect.y}px; width:${rect.w}px; height:${rect.h}px;"
         @click=${(e: MouseEvent) => {
           e.stopPropagation();
-          this.selectedNodeId = node.id;
+          this.selectedNodeId = node.id; this.confirmation = null; this.runMessage = "";
           this.sidebarTab = 'inspector';
         }}
       >
@@ -506,10 +489,8 @@ export class ArtflowApp extends LitElement {
           </div>
         </div>
 
-        ${swatch
-          ? html`<div class="swatch-bar" style="background:${swatch};">${swatch}</div>`
-          : nothing}
-
+        ${this.renderContent(node)}
+        ${node.execution_class === 'provider' ? html`<div class="model-name">${node.params.model}</div>` : nothing}
         ${previewUrl
           ? html`
               <div class="node-thumb-wrap" style="height:${rect.thumbH}px;">
@@ -518,60 +499,74 @@ export class ArtflowApp extends LitElement {
             `
           : nothing}
 
-        ${openPrep
-          ? html`
-              <div class="prep-box">
-                <div><strong>Ready to generate</strong> (${openPrep.prep_id})</div>
-                <div class="mono">confirm: ${openPrep.confirm_code} · ${openPrep.input_image_sha256s.length} imgs</div>
-                <div class="prep-thumbs">
-                  ${openPrep.input_image_sha256s.map(
-                    (h) => html`<img src="/api/v1/blobs/${h}/png" alt="ref" />`
-                  )}
-                </div>
-              </div>
-            `
-          : nothing}
       </div>
     `;
+  }
+
+  @state() private busy = false;
+  @state() private runMessage = '';
+  @state() private confirmation: {node:string; mode:string; prep:PrepRecord; prompt:string} | null = null;
+
+  private async executeNode(node: ResolvedNode, mode: string, confirm = false) {
+    if (this.busy) return;
+    const pending = this.confirmation;
+    this.busy = true;
+    this.confirmation = null;
+    this.runMessage = '';
+    try {
+      const res = await fetch('/api/v1/run',{
+        method:'POST',
+        headers:{'Content-Type':'application/json','X-Artflow-Session':document.querySelector<HTMLMetaElement>('meta[name="artflow-session"]')?.content ?? ''},
+        body:JSON.stringify({pipeline_id:this.selectedPipeline,node_id:node.id,mode,
+          ...(confirm && pending ? {prep_id:pending.prep.prep_id, request_digest:pending.prep.request_digest} : {})}),
+      });
+      const data = res.headers.get("content-type")?.includes("application/json") ? await res.json() : {error:await res.text()};
+      if (!res.ok) throw Error(data.error ?? 'Could not run this node');
+      this.activeRunId = data.run.run_id;
+      await this.loadAll();
+      if (this.selectedNodeId !== node.id) return;
+      if (data.preparation) {
+        const prep: PrepRecord = data.preparation;
+        const response = await fetch(`/api/v1/blobs/${prep.prompt_sha256}/text`);
+        if (!response.ok) throw Error('Could not load the prompt for review');
+        const {text} = await response.json();
+        if (this.selectedNodeId === node.id && !this.snapshot && prep.pipeline_id === this.selectedPipeline) {
+          this.confirmation = {node:node.id,mode,prep,prompt:text};
+        }
+      } else {
+        this.runMessage = data.run.status==='succeeded' ? 'Run complete' : data.run.nodes[node.id]?.error ?? data.run.status;
+      }
+    } catch(err) { this.runningNodes = new Set(); this.runMessage=String(err); }
+    finally { this.busy=false; }
+  }
+
+  private renderRun(node: ResolvedNode) {
+    if(this.isHistoricalRun()) return nothing;
+    const paid=node.execution_class==='provider';
+    const pending=this.confirmation;
+    if(pending?.node===node.id) return html`<div class="confirm">
+      <p>Review one billable request to Google using ${pending.prep.model}.</p>
+      <div class="prep-thumbs">
+        ${pending.prep.input_image_sha256s.map((sha,i)=>html`<img src="/api/v1/blobs/${sha}/png" alt="Input ${i+1}" />`)}
+      </div>
+      <pre class="node-content text">${pending.prompt}</pre>
+      ${pending.prep.matching_attempts.length ? html`<p>History already contains ${pending.prep.matching_attempts.length} attempts with these inputs.</p>` : nothing}
+      <div class="actions"><button @click=${()=>this.confirmation=null}>Cancel</button>
+        <button class="primary" @click=${()=>this.executeNode(node,pending.mode,true)}>Confirm paid run</button></div></div>`;
+    const disabled = this.busy || (paid && !this.project?.paid_enabled);
+    return html`<div class="actions">
+      <button class="primary" ?disabled=${disabled} @click=${()=>this.executeNode(node,'single')}>Run</button>
+      <button ?disabled=${disabled} @click=${()=>this.executeNode(node,'with_dependencies')}>Run with all dependencies</button>
+    </div>
+    ${paid ? html`<p>${this.project?.paid_enabled?'You will review the request before spending.':'Launch with a Gemini key to enable paid runs.'}</p>`:nothing}
+    ${this.busy || this.runMessage ? html`<p role="status">${this.busy?'Running...':this.runMessage}</p>`:nothing}`;
   }
 
   private renderInspector(pipe: ResolvedPipeline | null, run: RunRecord | null) {
     if (!pipe) return html`<div class="section">No pipeline loaded.</div>`;
     const node = this.selectedNodeId ? pipe.nodes[this.selectedNodeId] : null;
-    if (!node) {
-      return html`
-        <div class="section">
-          <h3>Inspector</h3>
-          <p style="color:var(--muted); margin:0;">
-            Click any node on the canvas to inspect full-resolution previews, pixel diffs,
-            timing, metrics, and provenance. Press <strong>Esc</strong> or click the canvas
-            background to deselect.
-          </p>
-        </div>
-        ${run?.provenance.dirty_files.length
-          ? html`
-              <div class="section">
-                <h3>Dirty Checkout Files (${run.provenance.dirty_files.length})</h3>
-                ${run.provenance.dirty_files.map(
-                  (f) => html`
-                    <div style="margin-bottom:8px;">
-                      <div class="mono"><strong>${f.status}</strong> ${f.path}</div>
-                      ${f.diff_excerpt
-                        ? html`<pre class="code-block">${f.diff_excerpt}</pre>`
-                        : nothing}
-                    </div>
-                  `
-                )}
-              </div>
-            `
-          : nothing}
-      `;
-    }
-
+    if (!node) return nothing;
     const rec = run?.nodes[node.id];
-    const openPrep = this.preps.find(
-      (p) => p.pipeline_id === this.selectedPipeline && p.node_id === node.id
-    );
     const previewUrl = this.nodePreviewUrl(node, rec);
     const imgStyle =
       this.previewScale === 'fit'
@@ -586,9 +581,8 @@ export class ArtflowApp extends LitElement {
             ? html`<span class="status-chip ${rec.status}">${rec.status.replace('_', ' ')}</span>`
             : nothing}
         </div>
-        <div class="mono" style="color:var(--muted); margin-bottom:8px; font-size:11px;">
-          ${node.uses}${rec ? ` · ${rec.elapsed_ms} ms` : ''}${node.display_file ? ` · ${node.display_file}` : ''}
-        </div>
+        ${this.renderContent(node)}
+        ${this.renderRun(node)}
         ${previewUrl
           ? html`
               <div class="preview-controls">
@@ -620,39 +614,6 @@ export class ArtflowApp extends LitElement {
           : nothing}
       </div>
 
-      ${openPrep
-        ? html`
-            <div class="section">
-              <h3>Human-Gated Paid Preparation</h3>
-              <div class="code-block">
-artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generation --prep ${openPrep.prep_id} --request ${openPrep.request_digest} --max-requests 1
-              </div>
-              <div style="margin-top:6px; color:var(--muted); font-size:11px;">
-                Confirm code: <strong style="color:var(--text)">${openPrep.confirm_code}</strong> ·
-                ${openPrep.price_note}
-              </div>
-            </div>
-          `
-        : nothing}
-
-      ${rec && Object.keys(rec.metrics).length > 0
-        ? html`
-            <div class="section">
-              <h3>Quantitative Metrics</h3>
-              <table class="kv-table">
-                ${Object.entries(rec.metrics).map(
-                  ([k, v]) => html`
-                    <tr>
-                      <td>${k}</td>
-                      <td class="mono">${JSON.stringify(v)}</td>
-                    </tr>
-                  `
-                )}
-              </table>
-            </div>
-          `
-        : nothing}
-
       ${rec?.diagnostics.length
         ? html`
             <div class="section">
@@ -679,7 +640,7 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
         : nothing}
 
       <div class="section">
-        <h3>Compare Target Against Prior Run</h3>
+        <h3>Compare runs</h3>
         <select
           style="width:100%; margin-bottom:8px;"
           .value=${this.compareRunId}
@@ -691,7 +652,7 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
             .map(
               (r) => html`
                 <option value="${r.run_id}">
-                  ${r.run_id} (${r.target} · ${r.status}${r.provenance.dirty ? ' · dirty' : ''})
+                  ${new Date(r.started_at).toLocaleString()} / ${r.target}
                 </option>
               `
             )}
@@ -714,35 +675,11 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
           : nothing}
       </div>
 
-      <div class="section">
-        <h3>Parameters & Provenance</h3>
-        <table class="kv-table">
-          <tr>
-            <td>Node ID</td>
-            <td class="mono">${node.id}</td>
-          </tr>
-          <tr>
-            <td>Work key</td>
-            <td class="mono">${rec?.work_key ? rec.work_key.slice(0, 16) : '-'}</td>
-          </tr>
-          ${rec?.change_reasons.length
-            ? html`
-                <tr>
-                  <td>Change reason</td>
-                  <td class="mono">${rec.change_reasons.join(', ')}</td>
-                </tr>
-              `
-            : nothing}
-          ${Object.entries(node.params).map(
-            ([k, v]) => html`
-              <tr>
-                <td>${k}</td>
-                <td class="mono">${JSON.stringify(v)}</td>
-              </tr>
-            `
-          )}
-        </table>
-      </div>
+      <details class="section">
+        <summary>Metadata</summary>
+        <p>${node.uses} ${rec ? `· ${rec.elapsed_ms} ms` : ''}</p>
+        <pre class="code-block">${JSON.stringify({parameters:node.params,metrics:rec?.metrics,changes:rec?.change_reasons},null,2)}</pre>
+      </details>
     `;
   }
 
@@ -762,15 +699,11 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
                   @click=${() => this.selectRun(r)}
                 >
                   <div class="run-item-row">
-                    <strong class="mono">${r.run_id}</strong>
+                    <strong>${r.target}</strong>
                     <span class="status-chip ${r.status}">${r.status}</span>
                   </div>
                   <div class="run-meta">
-                    ${r.pipeline_id}:${r.target} · ${r.provenance.branch}@${r.provenance.commit}
-                    ${r.provenance.dirty ? html`<span class="delta-badge">DIRTY</span>` : nothing}
-                    ${r.provenance.node_code_changed
-                      ? html`<span class="delta-badge code">NODE CODE CHANGED</span>`
-                      : nothing}
+                    ${new Date(r.started_at).toLocaleString()}
                   </div>
                 </div>
               `
@@ -785,7 +718,7 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
               (a) => html`
                 <div class="run-item">
                   <div class="run-item-row">
-                    <strong class="mono">${a.attempt_id}</strong>
+                    <strong>${a.target}</strong>
                     <span>
                       ${pinnedAttemptIds.has(a.attempt_id)
                         ? html`<span class="status-chip pinned_replay">PINNED</span>`
@@ -796,7 +729,7 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
                     </span>
                   </div>
                   <div class="run-meta">
-                    ${a.pipeline_id}:${a.target} · ${a.model} · req ${a.request_digest.slice(0, 10)}
+                    ${new Date(a.dispatched_at).toLocaleString()} / ${a.model}
                   </div>
                   ${a.output_png_sha256
                     ? html`
@@ -820,7 +753,7 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
   }
 
   render() {
-    const prov = this.activeRun()?.provenance ?? this.project?.provenance;
+
     const pipe = this.activePipelineGraph();
     const run = this.activeRun();
     const historical = this.isHistoricalRun();
@@ -830,7 +763,7 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
       <div class="app">
         <header class="topbar">
           <span class="brand">ARTFLOW</span>
-          <span class="readonly-tag">Read-Only</span>
+
 
           ${this.project
             ? html`
@@ -840,6 +773,8 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
                     this.selectedPipeline = (e.target as HTMLSelectElement).value;
                     const match = this.runs.find((r) => r.pipeline_id === this.selectedPipeline);
                     this.activeRunId = match?.run_id ?? null;
+                    this.snapshot = null;
+                    window.history.replaceState({}, '', '/');
                     this.selectedNodeId = null;
                     void this.recomputeLayout(true);
                   }}
@@ -851,28 +786,16 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
               `
             : nothing}
 
-          ${prov
-            ? html`
-                <span class="pill" title="${prov.worktree}">
-                  ${prov.branch}@${prov.commit}
-                </span>
-                ${prov.dirty ? html`<span class="pill dirty">DIRTY CHECKOUT</span>` : nothing}
-                ${prov.node_code_changed
-                  ? html`<span class="pill code-changed">NODE CODE CHANGED</span>`
-                  : nothing}
-              `
-            : nothing}
-
           ${historical
             ? html`
-                <span class="pill historical">HISTORICAL RUN: ${run?.run_id}</span>
+                <span class="pill historical">Viewing ${new Date(run!.started_at).toLocaleString()}</span>
                 <button
                   @click=${() => {
                     const latest = this.runs.find((r) => r.pipeline_id === this.selectedPipeline);
-                    if (latest) this.selectRun(latest);
+                    if (latest) void this.selectRun(latest,true);
                   }}
                 >
-                  Jump to Latest
+                  Back to live
                 </button>
               `
             : nothing}
@@ -904,13 +827,11 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
             `;
           })()}
 
-          <span class="pill ${this.sseConnected ? 'live' : ''}">
-            <span class="dot"></span>
-            ${this.sseConnected ? 'LIVE SSE' : 'RECONNECTING'}
-          </span>
+          ${!this.sseConnected ? html`<span>Reconnecting...</span>` : nothing}
+          <button @click=${()=>this.sidebarTab=this.sidebarTab==='history'?'inspector':'history'}>History</button>
         </header>
 
-        <div class="workspace">
+        <div class="workspace ${this.selectedNodeId || this.sidebarTab === 'history' ? 'has-panel' : ''}">
           <div
             class="canvas-wrap ${this.dragging ? 'dragging' : ''}"
             @mousedown=${this.onCanvasMouseDown}
@@ -942,7 +863,7 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
                     )}
                     ${this.renderWires(layout, run)}
                     ${layout.visibleNodeIds.map((id) =>
-                      this.renderNodeCard(pipe.nodes[id], layout.nodes[id], run)
+                      pipe.nodes[id] ? this.renderNodeCard(pipe.nodes[id], layout.nodes[id], run) : nothing
                     )}
                   </div>
                 `
@@ -952,7 +873,7 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
 
             <div class="canvas-hud">
               <button @click=${this.fitGraph}>Fit</button>
-              <button @click=${() => (this.zoom = 1)}>100%</button>
+              <button @click=${() => this.zoomCenter(1 / this.zoom)}>100%</button>
               <button @click=${() => this.zoomCenter(1.18)}>+</button>
               <button @click=${() => this.zoomCenter(1 / 1.18)}>-</button>
               <span class="pill">${Math.round(this.zoom * 100)}%</span>
@@ -960,19 +881,9 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
           </div>
 
           <aside class="sidebar">
-            <div class="tabs">
-              <button
-                class="tab ${this.sidebarTab === 'inspector' ? 'active' : ''}"
-                @click=${() => (this.sidebarTab = 'inspector')}
-              >
-                Inspector
-              </button>
-              <button
-                class="tab ${this.sidebarTab === 'history' ? 'active' : ''}"
-                @click=${() => (this.sidebarTab = 'history')}
-              >
-                History (${this.runs.length} / ${this.attempts.length})
-              </button>
+            <div class="panel-top">
+              <strong>${this.sidebarTab==='history'?'History':'Inspector'}</strong>
+              <button aria-label="Close panel" @click=${()=>{this.selectedNodeId=null; this.sidebarTab='inspector';}}>&times;</button>
             </div>
             <div class="panel-body">
               ${this.sidebarTab === 'inspector'

@@ -1,18 +1,24 @@
-use crate::engine::{collect_git_provenance, diff_runs};
+use crate::engine::{NodeRunMode, collect_git_provenance, diff_runs, run_node_from_ui};
 use crate::error::{ArtflowError, Result};
-use crate::graph::{LoadedProject, NodeRegistry, load_project};
+use crate::graph::{
+  LoadedProject, LocalNode, NodeContext, NodeRegistry, ResolvedPipeline, load_project,
+};
 use crate::lockfile::load_lockfile;
+use crate::nodes::loaders::execute_loader;
+use crate::provider::google::GoogleProvider;
 use crate::store::Store;
+use crate::value::Value;
 use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures_core::Stream;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -20,12 +26,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::ReceiverStream;
+use uuid::Uuid;
 
 struct ViewerState {
   manifest_path: PathBuf,
   registry: Arc<NodeRegistry>,
   store: Store,
   web_dist_dir: PathBuf,
+  session_token: String,
+  run_lock: Arc<tokio::sync::Mutex<()>>,
+  /// In-memory Gemini API key supplied at viewer launch (never logged or returned over HTTP).
+  gemini_api_key: Option<String>,
 }
 
 impl ViewerState {
@@ -50,32 +61,121 @@ struct DiffQuery {
   b: String,
 }
 
-/// Strictly enforces read-only GET/HEAD and loopback-only Origin checks.
-async fn read_only_guard(req: axum::extract::Request, next: Next) -> Response {
-  if req.method() != Method::GET && req.method() != Method::HEAD {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunNodeRequest {
+  pipeline_id: String,
+  node_id: String,
+  mode: NodeRunMode,
+  prep_id: Option<String>,
+  request_digest: Option<String>,
+}
+
+/// Strictly enforces loopback same-origin checks, and allows POST ONLY on `/api/v1/run`
+/// (which additionally requires the per-launch `X-Artflow-Session` token).
+async fn viewer_security_guard(req: axum::extract::Request, next: Next) -> Response {
+  let method = req.method().clone();
+  let path = req.uri().path().to_string();
+  let is_allowed_post = method == Method::POST && path == "/api/v1/run";
+  if method != Method::GET && method != Method::HEAD && !is_allowed_post {
     return (
       StatusCode::METHOD_NOT_ALLOWED,
-      "Artflow viewer is strictly read-only",
+      "Artflow viewer does not allow mutating pipeline definitions",
     )
       .into_response();
   }
-  if let Some(origin) = req.headers().get(header::ORIGIN) {
-    let ok = origin
-      .to_str()
-      .ok()
-      .is_some_and(|o| o.starts_with("http://127.0.0.1:") || o.starts_with("http://localhost:"));
-    if !ok {
-      return (StatusCode::FORBIDDEN, "Foreign origin rejected").into_response();
-    }
+  let host = req
+    .headers()
+    .get(header::HOST)
+    .and_then(|h| h.to_str().ok())
+    .unwrap_or("");
+  let local = host
+    .parse::<axum::http::uri::Authority>()
+    .is_ok_and(|a| matches!(a.host(), "127.0.0.1" | "localhost") && a.port_u16().is_some());
+  let origin = req.headers().get(header::ORIGIN);
+  if !local
+    || (is_allowed_post && origin.is_none())
+    || origin.is_some_and(|o| o != format!("http://{host}").as_str())
+  {
+    return (StatusCode::FORBIDDEN, "Foreign origin rejected").into_response();
   }
   let mut resp = next.run(req).await;
   resp.headers_mut().insert(
     header::CONTENT_SECURITY_POLICY,
     HeaderValue::from_static(
-      "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'",
+      "frame-ancestors 'none'; default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'",
     ),
   );
   resp
+}
+
+/// Use the actual loader and concatenation implementations for live inputs.
+/// For a saved run only read outputs that belong to its immutable record.
+fn collect_pipeline_node_previews(
+  pipe: &ResolvedPipeline,
+  snapshot: Option<(&Store, &crate::store::RunRecord)>,
+) -> BTreeMap<String, serde_json::Value> {
+  let mut previews = BTreeMap::new();
+  let mut texts = BTreeMap::<String, Value>::new();
+  for id in &pipe.topo_order {
+    let node = &pipe.nodes[id];
+    let socket = match node.uses.as_str() {
+      "core.load_text@1" | "text.concat@1" => "text",
+      "core.load_yaml@1" => "data",
+      _ => continue,
+    };
+    let value = if let Some((store, run)) = snapshot {
+      run
+        .nodes
+        .get(id)
+        .and_then(|record| record.outputs.get(socket))
+        .and_then(|meta| store.load_value(meta).ok())
+    } else if node.uses == "text.concat@1" {
+      let Some(parts) = node.bindings.get("parts").and_then(|refs| {
+        refs
+          .iter()
+          .map(|r| texts.get(&r.node).cloned())
+          .collect::<Option<Vec<_>>>()
+      }) else {
+        continue;
+      };
+      let inputs = BTreeMap::from([("parts".into(), Value::List(parts))]);
+      crate::nodes::loaders::TextConcatNode
+        .execute(&NodeContext {
+          node_id: id,
+          inputs: &inputs,
+          params: &node.params,
+        })
+        .ok()
+        .and_then(|mut out| out.values.remove(socket))
+    } else {
+      execute_loader(node)
+        .ok()
+        .and_then(|(mut out, _)| out.values.remove(socket))
+    };
+    let preview = match value {
+      Some(Value::Text(text)) => {
+        let preview = json!({"kind":"text","text":text});
+        texts.insert(id.clone(), Value::Text(text));
+        preview
+      }
+      Some(Value::Struct { json: val, .. }) => {
+        if let Some(hex) = val.as_str()
+          && hex.len() == 7
+          && hex.starts_with('#')
+          && hex[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+          json!({"kind":"color","hex":hex})
+        } else {
+          let yaml = serde_yaml_ng::to_string(&val).unwrap_or_else(|_| val.to_string());
+          json!({"kind":"yaml","text":yaml.trim()})
+        }
+      }
+      _ => continue,
+    };
+    previews.insert(id.clone(), preview);
+  }
+  previews
 }
 
 async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
@@ -83,25 +183,109 @@ async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
     Ok(proj) => {
       let prov = collect_git_provenance(&proj.repo_root);
       let mut locks = serde_json::Map::new();
+      let mut previews = serde_json::Map::new();
       for (id, pipe) in &proj.pipelines {
         if let Ok(lock) = load_lockfile(pipe) {
           locks.insert(id.clone(), json!(lock));
         }
+        previews.insert(
+          id.clone(),
+          json!(collect_pipeline_node_previews(pipe, None)),
+        );
       }
       let payload = json!({
         "project_id": proj.manifest.project_id,
         "default_target": proj.manifest.default_target,
         "owned_dirs": proj.manifest.owned_dirs,
         "exports": proj.manifest.exports,
+        "paid_enabled": state.gemini_api_key.is_some(),
         "provenance": prov,
         "pipelines": proj.pipelines,
         "lockfiles": locks,
+        "node_previews": previews,
       });
       axum::Json(payload).into_response()
     }
     Err(e) => (
       StatusCode::INTERNAL_SERVER_ERROR,
       axum::Json(json!({ "error": e.to_string() })),
+    )
+      .into_response(),
+  }
+}
+
+async fn api_run_node(
+  State(state): State<Arc<ViewerState>>,
+  headers: HeaderMap,
+  axum::Json(req): axum::Json<RunNodeRequest>,
+) -> Response {
+  let provided = headers
+    .get("x-artflow-session")
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or("");
+  if provided != state.session_token {
+    return (
+      StatusCode::FORBIDDEN,
+      axum::Json(json!({ "error": "Invalid or missing X-Artflow-Session token" })),
+    )
+      .into_response();
+  }
+
+  if req.prep_id.is_some() != req.request_digest.is_some() {
+    return (StatusCode::BAD_REQUEST, "Incomplete confirmation").into_response();
+  }
+  let Ok(guard) = state.run_lock.clone().try_lock_owned() else {
+    return (StatusCode::CONFLICT, "A run is already in progress").into_response();
+  };
+  let state_clone = state.clone();
+  let res = tokio::task::spawn_blocking(move || {
+    let _guard = guard;
+    let proj = state_clone.reload_project()?;
+    let provider = state_clone
+      .gemini_api_key
+      .clone()
+      .map(GoogleProvider::with_api_key);
+    let adapter_ref: Option<&dyn crate::provider::ProviderAdapter> = provider
+      .as_ref()
+      .map(|p| p as &dyn crate::provider::ProviderAdapter);
+    let result = run_node_from_ui(
+      &proj,
+      &state_clone.registry,
+      &state_clone.store,
+      &req.pipeline_id,
+      &req.node_id,
+      req.mode,
+      req.prep_id.as_deref().zip(req.request_digest.as_deref()),
+      adapter_ref,
+    );
+    if result.is_err() {
+      let _ = state_clone.store.append_event(
+        "run_failed",
+        &req.pipeline_id,
+        None,
+        Some(&req.node_id),
+        json!({}),
+      );
+    }
+    result
+  })
+  .await;
+
+  match res {
+    Ok(Ok((run, preparation, attempt))) => axum::Json(json!({
+      "run": run,
+      "attempt": attempt,
+      "preparation": preparation,
+    }))
+    .into_response(),
+    Ok(Err(e)) => (
+      StatusCode::BAD_REQUEST,
+      axum::Json(json!({ "error": e.to_string() })),
+    )
+      .into_response(),
+    Err(e) => (
+      StatusCode::INTERNAL_SERVER_ERROR,
+      axum::Json(json!({ "error": format!("Worker panic: {e}") })),
     )
       .into_response(),
   }
@@ -126,7 +310,14 @@ async fn api_run_detail(
   AxumPath(run_id): AxumPath<String>,
 ) -> Response {
   match state.store.find_run(&run_id) {
-    Ok(Some(run)) => axum::Json(run).into_response(),
+    Ok(Some(run)) => {
+      let mut detail = json!(run);
+      detail["node_previews"] = json!(collect_pipeline_node_previews(
+        &run.graph,
+        Some((&state.store, &run))
+      ));
+      axum::Json(detail).into_response()
+    }
     Ok(None) => (StatusCode::NOT_FOUND, "Run not found").into_response(),
     Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
   }
@@ -306,26 +497,27 @@ async fn api_events_sse(
 
 fn serve_static_asset(state: &ViewerState, rel: &str) -> Response {
   let clean = rel.trim_start_matches('/');
-  let target = if clean.is_empty() { "index.html" } else { clean };
-  // Reject path traversal.
+  let target = if clean.is_empty() {
+    "index.html"
+  } else {
+    clean
+  };
   if target.contains("..") || target.contains('\\') {
     return (StatusCode::BAD_REQUEST, "Invalid asset path").into_response();
   }
 
   let disk_path = state.web_dist_dir.join(target);
-  let bytes = std::fs::read(&disk_path)
-    .ok()
-    .or_else(|| {
-      // SPA fallback to index.html for client-side routes like `/runs/<id>`.
-      if !target.contains('.') {
-        std::fs::read(state.web_dist_dir.join("index.html")).ok()
-      } else {
-        None
-      }
-    });
+  let is_html_route = target == "index.html" || !target.contains('.');
+  let bytes = std::fs::read(&disk_path).ok().or_else(|| {
+    if !target.contains('.') {
+      std::fs::read(state.web_dist_dir.join("index.html")).ok()
+    } else {
+      None
+    }
+  });
 
   let Some(bytes) = bytes else {
-    if !target.contains('.') {
+    if is_html_route {
       return (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -335,6 +527,26 @@ fn serve_static_asset(state: &ViewerState, rel: &str) -> Response {
     }
     return (StatusCode::NOT_FOUND, "Asset not found").into_response();
   };
+
+  if is_html_route {
+    // Inject the per-launch session token into index.html so only the same-origin browser page
+    // can invoke POST /api/v1/run.
+    let html_str = String::from_utf8_lossy(&bytes);
+    let meta_tag = format!(
+      "<meta name=\"artflow-session\" content=\"{}\" />",
+      state.session_token
+    );
+    let injected = if html_str.contains("</head>") {
+      html_str.replacen("</head>", &format!("  {meta_tag}\n  </head>"), 1)
+    } else {
+      format!("{meta_tag}{html_str}")
+    };
+    return (
+      [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+      injected,
+    )
+      .into_response();
+  }
 
   let mime = if target.ends_with(".js") {
     "application/javascript; charset=utf-8"
@@ -368,15 +580,29 @@ pub fn build_router(
   store: Store,
   web_dist_dir: PathBuf,
 ) -> Router {
+  build_router_with_secret(manifest_path, registry, store, web_dist_dir, None)
+}
+
+pub fn build_router_with_secret(
+  manifest_path: PathBuf,
+  registry: Arc<NodeRegistry>,
+  store: Store,
+  web_dist_dir: PathBuf,
+  gemini_api_key: Option<String>,
+) -> Router {
   let state = Arc::new(ViewerState {
     manifest_path,
     registry,
     store,
     web_dist_dir,
+    run_lock: Arc::new(tokio::sync::Mutex::new(())),
+    session_token: Uuid::new_v4().simple().to_string(),
+    gemini_api_key,
   });
 
   Router::new()
     .route("/api/v1/project", get(api_project))
+    .route("/api/v1/run", post(api_run_node))
     .route("/api/v1/runs", get(api_runs))
     .route("/api/v1/runs/{run_id}", get(api_run_detail))
     .route("/api/v1/attempts", get(api_attempts))
@@ -391,7 +617,7 @@ pub fn build_router(
     .route("/api/v1/events", get(api_events_sse))
     .route("/", get(static_root))
     .route("/{*path}", get(static_any))
-    .layer(middleware::from_fn(read_only_guard))
+    .layer(middleware::from_fn(viewer_security_guard))
     .with_state(state)
 }
 
@@ -413,13 +639,16 @@ pub fn serve_viewer(
   registry: Arc<NodeRegistry>,
   store: Store,
   preferred_port: u16,
+  gemini_api_key: Option<String>,
 ) -> Result<()> {
+  let paid_armed = gemini_api_key.is_some();
   let web_dist = default_web_dist_dir(&project.repo_root);
-  let router = build_router(
+  let router = build_router_with_secret(
     project.manifest_path.clone(),
     registry,
     store,
     web_dist,
+    gemini_api_key,
   );
   let rt = tokio::runtime::Builder::new_multi_thread()
     .enable_all()
@@ -437,8 +666,16 @@ pub fn serve_viewer(
     let bound = listener
       .local_addr()
       .map_err(|e| ArtflowError::Other(format!("local_addr: {e}")))?;
-    println!("Artflow read-only viewer running at http://{bound}");
+    println!("Artflow viewer running at http://{bound}");
     println!("Worktree: {}", project.repo_root.display());
+    println!(
+      "Paid Google Gemini execution from UI: {}",
+      if paid_armed {
+        "ARMED (in-memory secret)"
+      } else {
+        "disabled (no key supplied)"
+      }
+    );
     println!("Press Ctrl+C to stop.");
     axum::serve(listener, router)
       .await

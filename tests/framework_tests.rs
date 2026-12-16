@@ -79,7 +79,7 @@ nodes:
       prompt: prompt.text
       images: [source.rgba, ref1.rgba]
     with:
-      model: gemini-3.1-flash-image-preview
+      model: gemini-nano-banana-3
       size: 1K
       aspect_ratio: "1:1"
       seed: 42
@@ -464,8 +464,10 @@ fn google_payload_serialization_and_response_decoding() {
   let png = make_solid_png(4, 4, [10, 20, 30, 255]);
   let req = FrozenProviderRequest {
     provider: "google".into(),
-    endpoint: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-image-preview:generateContent".into(),
-    model: "gemini-3.1-flash-image-preview".into(),
+    endpoint:
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent"
+        .into(),
+    model: "gemini-nano-banana-3".into(),
     prompt_text: "Paint molecule".into(),
     prompt_sha256: "abc".into(),
     input_pngs: vec![png.clone()],
@@ -479,7 +481,7 @@ fn google_payload_serialization_and_response_decoding() {
 
   let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
   let resp_json = json!({
-    "modelVersion": "gemini-3.1-flash-image-preview-001",
+    "modelVersion": "gemini-nano-banana-3-001",
     "responseId": "resp-123",
     "candidates": [{
       "content": {
@@ -495,7 +497,7 @@ fn google_payload_serialization_and_response_decoding() {
 }
 
 #[test]
-fn read_only_viewer_serves_runs_blobs_and_rejects_writes_and_foreign_origins() {
+fn viewer_serves_artifacts_and_restricts_runs_to_the_local_session() {
   let tmp = TempDir::new().unwrap();
   let data_tmp = TempDir::new().unwrap();
   let manifest = write_fixture_project(tmp.path());
@@ -572,6 +574,84 @@ fn read_only_viewer_serves_runs_blobs_and_rejects_writes_and_foreign_origins() {
       .unwrap();
     assert_eq!(evil_resp.status().as_u16(), 403);
 
+    let html = agent
+      .get(&base)
+      .call()
+      .unwrap()
+      .into_body()
+      .read_to_string()
+      .unwrap();
+    let token = html
+      .split_once("name=\"artflow-session\" content=\"")
+      .unwrap()
+      .1
+      .split('"')
+      .next()
+      .unwrap();
+    let post = |origin: &str, session: &str, node: &str| {
+      agent
+        .post(&format!("{base}/api/v1/run"))
+        .header("Origin", origin)
+        .header("X-Artflow-Session", session)
+        .send_json(json!({"pipeline_id":"emblem","node_id":node,"mode":"single"}))
+        .unwrap()
+    };
+    assert_eq!(post(&base, "wrong", "thumb").status().as_u16(), 403);
+    assert_eq!(
+      post("http://localhost:42", token, "thumb")
+        .status()
+        .as_u16(),
+      403
+    );
+    assert_eq!(post(&base, token, "paint").status().as_u16(), 400);
+    assert_eq!(post(&base, token, "thumb").status().as_u16(), 200);
     server.abort();
   });
+}
+
+#[test]
+fn viewer_forces_only_requested_work_and_binds_confirmation_to_frozen_inputs() {
+  use artflow::engine::{NodeRunMode::*, run_node_from_ui};
+  let tmp = TempDir::new().unwrap();
+  let manifest = write_fixture_project(tmp.path());
+  let reg = artflow::default_registry();
+  let project = load_project(&manifest, &reg).unwrap();
+  let store = Store::open_at(tmp.path().join("store")).unwrap();
+  let fake = FakeProvider::new(vec![FakeBehavior::Success(make_solid_png(
+    8,
+    8,
+    [1, 2, 3, 255],
+  ))]);
+  let run = |node, mode, confirmation| {
+    run_node_from_ui(
+      &project,
+      &reg,
+      &store,
+      "emblem",
+      node,
+      mode,
+      confirmation,
+      Some(&fake),
+    )
+  };
+  run("source", Single, None).unwrap();
+  let local = run("thumb", Single, None).unwrap().0;
+  assert_eq!(local.nodes["source"].status, NodeStatus::Cached);
+  assert_eq!(local.nodes["thumb"].status, NodeStatus::Succeeded);
+  let full = run("thumb", WithDependencies, None).unwrap().0;
+  assert_eq!(full.nodes["source"].status, NodeStatus::Succeeded);
+  let prep = run("paint", Single, None).unwrap().1.unwrap();
+  let confirm = Some((prep.prep_id.as_str(), prep.request_digest.as_str()));
+  assert!(run("thumb", Single, confirm).is_err());
+  let guide = tmp.path().join("emblem/guide.txt");
+  let original = fs::read(&guide).unwrap();
+  fs::write(&guide, "Changed").unwrap();
+  assert!(run("paint", Single, confirm).is_err());
+  assert_eq!(fake.call_count(), 0);
+  fs::write(&guide, original).unwrap();
+  let (result, _, attempt) = run("paint", Single, confirm).unwrap();
+  assert_eq!(result.status, "succeeded");
+  assert!(attempt.is_some());
+  assert!(run("paint", Single, confirm).is_err());
+  assert_eq!(fake.call_count(), 1);
 }

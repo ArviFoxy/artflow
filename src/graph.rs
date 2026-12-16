@@ -869,22 +869,18 @@ fn resolve_output_type(
 }
 
 impl ResolvedPipeline {
-  /// Returns ancestors of the requested target socket in deterministic topological order.
-  pub fn ancestors_for_target(&self, target_name: &str) -> Result<(SocketRef, Vec<String>)> {
-    let target = self
-      .targets
-      .get(target_name)
-      .ok_or_else(|| ArtflowError::Other(format!(
-        "Target `{target_name}` not found in pipeline `{}` (available: {})",
-        self.id,
-        self.targets.keys().cloned().collect::<Vec<_>>().join(", ")
-      )))?
-      .clone();
-
+  /// Returns ancestors of any node ID (inclusive) in deterministic topological order.
+  pub fn ancestors_for_node(&self, node_id: &str) -> Result<Vec<String>> {
+    if !self.nodes.contains_key(node_id) {
+      return Err(ArtflowError::Other(format!(
+        "Node `{node_id}` not found in pipeline `{}`",
+        self.id
+      )));
+    }
     let mut needed = BTreeSet::new();
     let mut queue = VecDeque::new();
-    needed.insert(target.node.clone());
-    queue.push_back(target.node.clone());
+    needed.insert(node_id.to_string());
+    queue.push_back(node_id.to_string());
 
     while let Some(cur) = queue.pop_front() {
       let node = &self.nodes[&cur];
@@ -897,12 +893,29 @@ impl ResolvedPipeline {
       }
     }
 
-    let ordered = self
-      .topo_order
-      .iter()
-      .filter(|id| needed.contains(*id))
-      .cloned()
-      .collect();
+    Ok(
+      self
+        .topo_order
+        .iter()
+        .filter(|id| needed.contains(*id))
+        .cloned()
+        .collect(),
+    )
+  }
+
+  /// Returns ancestors of the requested target socket in deterministic topological order.
+  pub fn ancestors_for_target(&self, target_name: &str) -> Result<(SocketRef, Vec<String>)> {
+    let target = self
+      .targets
+      .get(target_name)
+      .ok_or_else(|| ArtflowError::Other(format!(
+        "Target `{target_name}` not found in pipeline `{}` (available: {})",
+        self.id,
+        self.targets.keys().cloned().collect::<Vec<_>>().join(", ")
+      )))?
+      .clone();
+
+    let ordered = self.ancestors_for_node(&target.node)?;
     Ok((target, ordered))
   }
 }

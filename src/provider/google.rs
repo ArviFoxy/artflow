@@ -47,6 +47,13 @@ pub fn build_request_payload(req: &FrozenProviderRequest) -> serde_json::Value {
     image_config.insert("imageSize".into(), json!(size));
   }
 
+  if let Some(background) = req
+    .params
+    .get("background")
+    .and_then(serde_json::Value::as_str)
+  {
+    image_config.insert("background".into(), json!(background.to_ascii_uppercase()));
+  }
   let mut generation_config = serde_json::Map::new();
   generation_config.insert("responseModalities".into(), json!(["IMAGE"]));
   if !image_config.is_empty() {
@@ -82,7 +89,7 @@ pub fn parse_response_payload(
       .and_then(serde_json::Value::as_str)
       .unwrap_or("Unknown Google API error");
     return Err(ProviderDispatchError::Rejected {
-      message: sanitize_error(msg),
+      message: sanitize_error(msg, None),
       raw_response: Some(raw_bytes.to_vec()),
     });
   }
@@ -139,17 +146,45 @@ pub fn parse_response_payload(
   })
 }
 
-fn sanitize_error(raw: &str) -> String {
-  // Never echo potential bearer/API key fragments.
+fn sanitize_error(raw: &str, explicit_key: Option<&str>) -> String {
+  let mut out = raw.to_string();
+  if let Some(key) = explicit_key
+    && !key.is_empty()
+  {
+    out = out.replace(key, "[REDACTED]");
+  }
   if let Ok(key) = std::env::var(HUMAN_API_KEY_ENV)
     && !key.is_empty()
   {
-    return raw.replace(&key, "[REDACTED]");
+    out = out.replace(&key, "[REDACTED]");
   }
-  raw.to_string()
+  out
 }
 
-pub struct GoogleProvider;
+pub struct GoogleProvider {
+  /// Optional in-memory API key supplied exclusively by the interactive viewer/runner.
+  explicit_api_key: Option<String>,
+}
+
+impl Default for GoogleProvider {
+  fn default() -> Self {
+    Self {
+      explicit_api_key: None,
+    }
+  }
+}
+
+impl GoogleProvider {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn with_api_key(key: String) -> Self {
+    Self {
+      explicit_api_key: Some(key),
+    }
+  }
+}
 
 impl ProviderAdapter for GoogleProvider {
   fn name(&self) -> &str {
@@ -160,18 +195,27 @@ impl ProviderAdapter for GoogleProvider {
     &self,
     req: &FrozenProviderRequest,
   ) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
-    if !req.endpoint.starts_with(ALLOWED_HOST) {
+    if endpoint_for_model(&req.model).as_deref().ok() != Some(req.endpoint.as_str()) {
       return Err(ProviderDispatchError::LocalError(format!(
         "Endpoint `{}` is not in the fixed Google allowlist",
         req.endpoint
       )));
     }
-    let api_key = std::env::var(HUMAN_API_KEY_ENV)
-      .ok()
-      .filter(|k| !k.trim().is_empty())
+    let api_key = self
+      .explicit_api_key
+      .as_deref()
+      .map(str::trim)
+      .filter(|k| !k.is_empty())
+      .map(str::to_string)
+      .or_else(|| {
+        std::env::var(HUMAN_API_KEY_ENV)
+          .ok()
+          .map(|k| k.trim().to_string())
+          .filter(|k| !k.is_empty())
+      })
       .ok_or_else(|| {
         ProviderDispatchError::LocalError(format!(
-          "Missing human-only credential `{HUMAN_API_KEY_ENV}`. Set it only in your interactive terminal session."
+          "Missing human-only Gemini credential (`{HUMAN_API_KEY_ENV}` or `--gemini-key-file`)."
         ))
       })?;
 
@@ -189,16 +233,23 @@ impl ProviderAdapter for GoogleProvider {
       .header("content-type", "application/json")
       .send_json(&payload)
       .map_err(|e| ProviderDispatchError::UnknownOutcome {
-        message: sanitize_error(&format!("Transport error after dispatch: {e}")),
+        message: sanitize_error(
+          &format!("Transport error after dispatch: {e}"),
+          Some(&api_key),
+        ),
       })?;
 
     let status = resp.status().as_u16();
-    let raw_bytes = resp
-      .into_body()
-      .read_to_vec()
-      .map_err(|e| ProviderDispatchError::UnknownOutcome {
-        message: sanitize_error(&format!("Failed reading response body (HTTP {status}): {e}")),
-      })?;
+    let raw_bytes =
+      resp
+        .into_body()
+        .read_to_vec()
+        .map_err(|e| ProviderDispatchError::UnknownOutcome {
+          message: sanitize_error(
+            &format!("Failed reading response body (HTTP {status}): {e}"),
+            Some(&api_key),
+          ),
+        })?;
 
     if !(200..300).contains(&status) {
       let parsed_msg = serde_json::from_slice::<serde_json::Value>(&raw_bytes)
@@ -211,7 +262,10 @@ impl ProviderAdapter for GoogleProvider {
         })
         .unwrap_or_else(|| format!("HTTP {status}"));
       return Err(ProviderDispatchError::Rejected {
-        message: sanitize_error(&format!("Google API HTTP {status}: {parsed_msg}")),
+        message: sanitize_error(
+          &format!("Google API HTTP {status}: {parsed_msg}"),
+          Some(&api_key),
+        ),
         raw_response: Some(raw_bytes),
       });
     }

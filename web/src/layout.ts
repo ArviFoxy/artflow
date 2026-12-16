@@ -47,10 +47,7 @@ export interface ElkLayoutResult {
 
 const elk = new ELK();
 
-/**
- * Resolves visible nodes and composes transitive edges across hidden nodes:
- * if `u -> h1 -> ... -> v` with `h*` hidden, emits a dotted composed edge `u ..> v`.
- */
+/** Collapse each path through hidden nodes, including dependencies that change type. */
 export function resolveVisibleGraph(
   pipe: ResolvedPipeline,
   showHidden: boolean
@@ -74,12 +71,12 @@ export function resolveVisibleGraph(
 
   const outgoing = new Map<string, ResolvedEdge[]>();
   for (const e of pipe.edges) {
-    let list = outgoing.get(e.from_node);
-    if (!list) {
-      list = [];
-      outgoing.set(e.from_node, list);
+    let outList = outgoing.get(e.from_node);
+    if (!outList) {
+      outList = [];
+      outgoing.set(e.from_node, outList);
     }
-    list.push(e);
+    outList.push(e);
   }
 
   const displayEdges: DisplayEdge[] = [];
@@ -92,7 +89,6 @@ export function resolveVisibleGraph(
       continue;
     }
 
-    // BFS/DFS through consecutive hidden nodes to compose `u -> hidden* -> v`.
     const stack: Array<{ nodeId: string; path: string[] }> = [
       { nodeId: e.to_node, path: [e.to_node] },
     ];
@@ -102,7 +98,10 @@ export function resolveVisibleGraph(
       for (const ne of nextEdges) {
         if (hiddenSet.has(ne.to_node)) {
           if (!cur.path.includes(ne.to_node)) {
-            stack.push({ nodeId: ne.to_node, path: [...cur.path, ne.to_node] });
+            stack.push({
+              nodeId: ne.to_node,
+              path: [...cur.path, ne.to_node],
+            });
           }
         } else {
           const key = `${e.from_node}.${e.from_socket}->${ne.to_node}.${ne.to_socket}`;
@@ -135,16 +134,16 @@ export function resolveVisibleGraph(
   return { visibleIds, displayEdges };
 }
 
-/** Converts orthogonal ELK bend points into a clean rounded-corner SVG path. */
-function roundedPolylinePath(points: ElkPoint[], radius = 10): string {
+/** Converts ELK routed points into a smooth rounded-corner SVG path. */
+function roundedPolylinePath(points: ElkPoint[], radius = 14): string {
   if (points.length === 0) return '';
   if (points.length === 1) return `M ${points[0].x} ${points[0].y}`;
   if (points.length === 2) {
     const [a, b] = points;
-    const dx = Math.max(24, Math.abs(b.x - a.x) * 0.42);
-    return `M ${a.x} ${a.y} C ${a.x + dx} ${a.y}, ${b.x - dx} ${b.y}, ${b.x} ${b.y}`;
+    const dx = Math.max(32, Math.abs(b.x - a.x) * 0.44);
+    return `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} C ${(a.x + dx).toFixed(1)} ${a.y.toFixed(1)}, ${(b.x - dx).toFixed(1)} ${b.y.toFixed(1)}, ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
   }
-  const parts: string[] = [`M ${points[0].x} ${points[0].y}`];
+  const parts: string[] = [`M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`];
   for (let i = 1; i < points.length - 1; i++) {
     const prev = points[i - 1];
     const curr = points[i];
@@ -157,7 +156,7 @@ function roundedPolylinePath(points: ElkPoint[], radius = 10): string {
     const len2 = Math.hypot(v2x, v2y);
     const r = Math.min(radius, len1 * 0.45, len2 * 0.45);
     if (r < 0.5) {
-      parts.push(`L ${curr.x} ${curr.y}`);
+      parts.push(`L ${curr.x.toFixed(1)} ${curr.y.toFixed(1)}`);
     } else {
       const p1x = curr.x + (v1x / len1) * r;
       const p1y = curr.y + (v1y / len1) * r;
@@ -168,8 +167,12 @@ function roundedPolylinePath(points: ElkPoint[], radius = 10): string {
     }
   }
   const last = points[points.length - 1];
-  parts.push(`L ${last.x} ${last.y}`);
+  parts.push(`L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`);
   return parts.join(' ');
+}
+
+export function socketYOffset(index: number): number {
+  return 42 + index * 19;
 }
 
 function buildElkLeaf(node: ResolvedNode, sz: NodeSize): ElkNode {
@@ -177,17 +180,17 @@ function buildElkLeaf(node: ResolvedNode, sz: NodeSize): ElkNode {
     ...node.inputs.map((inp, idx) => ({
       id: `${node.id}:in:${inp.name}`,
       x: 0,
-      y: 41 + idx * 19,
-      width: 1,
-      height: 1,
+      y: socketYOffset(idx),
+      width: 0,
+      height: 0,
       layoutOptions: { 'elk.port.side': 'WEST' },
     })),
     ...node.outputs.map((out, idx) => ({
       id: `${node.id}:out:${out.name}`,
       x: sz.w,
-      y: 41 + idx * 19,
-      width: 1,
-      height: 1,
+      y: socketYOffset(idx),
+      width: 0,
+      height: 0,
       layoutOptions: { 'elk.port.side': 'EAST' },
     })),
   ];
@@ -210,12 +213,14 @@ export async function runElkLayout(
 ): Promise<ElkLayoutResult> {
   const { visibleIds, displayEdges } = resolveVisibleGraph(pipe, showHidden);
   const groupDefs = pipe.groups ?? {};
+  const nodeGroup = new Map<string, string>();
   const grouped: Record<string, ResolvedNode[]> = {};
   const ungrouped: ResolvedNode[] = [];
 
   for (const id of visibleIds) {
     const node = pipe.nodes[id];
     if (node.group && groupDefs[node.group]) {
+      nodeGroup.set(id, node.group);
       (grouped[node.group] ??= []).push(node);
     } else {
       ungrouped.push(node);
@@ -228,138 +233,107 @@ export async function runElkLayout(
     return oa !== ob ? oa - ob : a.localeCompare(b);
   });
 
-  const children: ElkNode[] = [];
-
-  for (const gid of orderedGroupIds) {
-    const members = grouped[gid];
-    children.push({
-      id: `group:${gid}`,
-      children: members.map((n) => buildElkLeaf(n, sizes[n.id])),
-      layoutOptions: {
-        'elk.padding': '[top=38,left=16,bottom=16,right=16]',
-        'elk.spacing.nodeNode': '18',
-        'elk.layered.spacing.nodeNodeBetweenLayers': '46',
-      },
+  // Route each group with boundary ports. The outer layout uses the same
+  // ports at their resolved positions, so paths join at the frame exactly.
+  const options = {
+    'elk.algorithm': 'layered', 'elk.direction': 'RIGHT', 'elk.edgeRouting': 'ORTHOGONAL',
+    'elk.layered.nodePlacement.strategy': 'NETWORK_SIMPLEX',
+    'elk.layered.spacing.nodeNodeBetweenLayers': '46',
+    'elk.layered.spacing.edgeEdgeBetweenLayers': '9',
+    'elk.spacing.nodeNode': '18', 'elk.spacing.edgeNode': '12',
+    'elk.spacing.edgeEdge': '9', 'elk.layered.thoroughness': '18',
+    'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
+  };
+  const leaf = (n: ResolvedNode) => buildElkLeaf(n, sizes[n.id]);
+  const parts = new Map<string, ElkNode>();
+  for (const id of orderedGroupIds) {
+    parts.set(id, {
+      id: 'group:' + id, children: grouped[id].map(leaf), edges: [], ports: [],
+      layoutOptions: {...options, 'elk.layered.nodePlacement.strategy': 'SIMPLE', 'elk.portConstraints': 'FIXED_SIDE',
+        'elk.padding': '[top=38,left=20,bottom=18,right=20]'},
     });
   }
-
-  for (const n of ungrouped) {
-    children.push(buildElkLeaf(n, sizes[n.id]));
-  }
-
-  const elkEdges: ElkExtendedEdge[] = displayEdges.map((de, idx) => ({
-    id: `e:${idx}`,
-    sources: [`${de.edge.from_node}:out:${de.edge.from_socket}`],
-    targets: [`${de.edge.to_node}:in:${de.edge.to_socket}`],
-  }));
-
-  const graph: ElkNode = {
-    id: 'root',
-    children,
-    edges: elkEdges,
-    layoutOptions: {
-      'elk.algorithm': 'layered',
-      'elk.direction': 'RIGHT',
-      'elk.hierarchyHandling': 'INCLUDE_CHILDREN',
-      'elk.edgeRouting': 'ORTHOGONAL',
-      'elk.layered.crossingMinimization.strategy': 'LAYER_SWEEP',
-      'elk.layered.nodePlacement.strategy': 'BRANDES_KOEPF',
-      'elk.spacing.nodeNode': '24',
-      'elk.layered.spacing.nodeNodeBetweenLayers': '64',
-      'elk.spacing.edgeNode': '16',
-      'elk.spacing.edgeEdge': '10',
-      'elk.layered.spacing.edgeNodeBetweenLayers': '22',
-      'elk.padding': '[top=32,left=32,bottom=32,right=32]',
-    },
+  const rootEdges: ElkExtendedEdge[] = [];
+  const wire = (id: string, a: string, b: string) => ({id, sources:[a], targets:[b]});
+  const boundary = (g: ElkNode, name: string, side: string) => {
+    const west = side === 'WEST';
+    g.children!.push({
+      id:name, width:0,height:0,
+      layoutOptions:{'elk.layered.layering.layerConstraint':west?'FIRST':'LAST'},
+      ports:[{id:name+':end',width:0,height:0,layoutOptions:{'elk.port.side':west?'EAST':'WEST'}}],
+    });
+    return name;
   };
-
-  const laidOut = await elk.layout(graph);
-
-  const nodes: Record<string, PositionedNode> = {};
-  const groups: PositionedGroup[] = [];
-
-  for (const child of laidOut.children ?? []) {
-    const cx = child.x ?? 0;
-    const cy = child.y ?? 0;
-    if (child.id.startsWith('group:')) {
-      const gid = child.id.slice('group:'.length);
-      const def = groupDefs[gid];
-      groups.push({
-        id: gid,
-        title: def?.title ?? gid,
-        color: def?.color ?? '#64748b',
-        x: cx,
-        y: cy,
-        w: child.width ?? 200,
-        h: child.height ?? 160,
-      });
-      for (const leaf of child.children ?? []) {
-        const sz = sizes[leaf.id];
-        nodes[leaf.id] = {
-          x: cx + (leaf.x ?? 0),
-          y: cy + (leaf.y ?? 0),
-          w: sz.w,
-          h: sz.h,
-          thumbH: sz.thumbH,
-        };
-      }
-    } else {
-      const sz = sizes[child.id];
-      nodes[child.id] = {
-        x: cx,
-        y: cy,
-        w: sz.w,
-        h: sz.h,
-        thumbH: sz.thumbH,
-      };
+  displayEdges.forEach(({edge:e}, i) => {
+    const src = parts.get(nodeGroup.get(e.from_node) ?? '');
+    const dst = parts.get(nodeGroup.get(e.to_node) ?? '');
+    let a = e.from_node + ':out:' + e.from_socket;
+    let b = e.to_node + ':in:' + e.to_socket;
+    const key = String(i);
+    if (src && src === dst) {
+      src.edges!.push(wire(key, a, b));
+      return;
     }
-  }
-
-  const routedMap = new Map<string, ElkPoint[]>();
-  const collectEdges = (container: ElkNode, ox: number, oy: number) => {
-    for (const e of (container.edges ?? []) as ElkExtendedEdge[]) {
-      const sec = e.sections?.[0];
-      if (!sec) continue;
-      const pts: ElkPoint[] = [
-        { x: ox + sec.startPoint.x, y: oy + sec.startPoint.y },
-        ...(sec.bendPoints ?? []).map((bp) => ({ x: ox + bp.x, y: oy + bp.y })),
-        { x: ox + sec.endPoint.x, y: oy + sec.endPoint.y },
-      ];
-      routedMap.set(e.id, pts);
+    if (src) {
+      const out = boundary(src, 'out:' + key, 'EAST');
+      src.edges!.push(wire(key, a, out+':end'));
+      a = out;
     }
-    for (const ch of container.children ?? []) {
-      collectEdges(ch, ox + (ch.x ?? 0), oy + (ch.y ?? 0));
+    if (dst) {
+      const input = boundary(dst, 'in:' + key, 'WEST');
+      dst.edges!.push(wire(key, input+':end', b));
+      b = input;
     }
-  };
-  collectEdges(laidOut, 0, 0);
-
-  const edges: RoutedEdge[] = displayEdges.map((de, idx) => {
-    const pts = routedMap.get(`e:${idx}`);
-    if (pts && pts.length >= 2) {
-      return { ...de, pathD: roundedPolylinePath(pts, 10) };
-    }
-    const fr = nodes[de.edge.from_node];
-    const tr = nodes[de.edge.to_node];
-    const from = pipe.nodes[de.edge.from_node];
-    const to = pipe.nodes[de.edge.to_node];
-    if (!fr || !tr || !from || !to) return { ...de, pathD: '' };
-    const outIdx = Math.max(0, from.outputs.findIndex((o) => o.name === de.edge.from_socket));
-    const inIdx = Math.max(0, to.inputs.findIndex((i) => i.name === de.edge.to_socket));
-    return {
-      ...de,
-      pathD: roundedPolylinePath([
-        { x: fr.x + fr.w, y: fr.y + 41 + outIdx * 19 },
-        { x: tr.x, y: tr.y + 41 + inIdx * 19 },
-      ]),
-    };
+    rootEdges.push(wire(key, a, b));
   });
 
-  return {
-    visibleNodeIds: visibleIds,
-    nodes,
-    groups,
-    edges,
-    width: Math.max(800, Math.ceil((laidOut.width ?? 800) + 48)),
-    height: Math.max(600, Math.ceil((laidOut.height ?? 600) + 48)),
-  };
+  const frames = await Promise.all([...parts.values()].map(g => elk.layout(g)));
+  const root: ElkNode = await elk.layout({
+    id:'root', edges:rootEdges,
+    children:[...ungrouped.map(leaf), ...frames.map(g => ({
+      id:g.id, width:g.width, height:g.height, ports:g.children!.filter(n=>!sizes[n.id]).map(n=>{
+        const west = n.id.startsWith('in:');
+        return {id:n.id, x:west?0:g.width!, y:n.y!,width:0,height:0,
+          layoutOptions:{'elk.port.side':west?'WEST':'EAST'}};
+      }),
+      layoutOptions:{'elk.portConstraints':'FIXED_POS'},
+    }))],
+    layoutOptions:{...options, 'elk.padding':'[top=12,left=12,bottom=12,right=12]',
+      'elk.layered.crossingMinimization.forceNodeModelOrder':'true',
+      'elk.layered.spacing.nodeNodeBetweenLayers':'68'},
+  });
+  const nodes: Record<string, PositionedNode> = {};
+  const groups: PositionedGroup[] = [];
+  const paths = new Map<string, Map<string,ElkPoint[]>>();
+  function collect(g: ElkNode, x: number, y: number) {
+    const routes = new Map<string,ElkPoint[]>();
+    paths.set(g.id, routes);
+    for (const e of g.edges ?? []) {
+      const s = e.sections?.[0];
+      if (!s) throw Error('Missing ELK route for ' + e.id);
+      routes.set(e.id,[s.startPoint,...(s.bendPoints ?? []),s.endPoint].map(p=>({x:x+p.x,y:y+p.y})));
+    }
+    for (const child of g.children ?? []) {
+      const cx = x + child.x!, cy = y + child.y!;
+      const frame = frames.find(f=>f.id===child.id);
+      if (frame) {
+        const id = child.id.slice(6), def = groupDefs[id];
+        groups.push({id,title:def.title,color:def.color ?? '#64748b',x:cx,y:cy,w:child.width!,h:child.height!});
+        collect(frame,cx,cy);
+      } else if (sizes[child.id]) nodes[child.id] = {...sizes[child.id],x:cx,y:cy};
+    }
+  }
+  collect(root,0,0);
+  const edges = displayEdges.map((de,i)=>{
+    const from = nodeGroup.get(de.edge.from_node), to = nodeGroup.get(de.edge.to_node);
+    const points: ElkPoint[] = [];
+    for (const key of new Set(['group:'+from,'root','group:'+to])) {
+      for (const p of paths.get(key)?.get(String(i)) ?? []) {
+        const prev = points.at(-1);
+        if (!prev || Math.hypot(prev.x-p.x,prev.y-p.y)>0.01) points.push(p);
+      }
+    }
+    return {...de,pathD:roundedPolylinePath(points,8)};
+  });
+  return {nodes,groups,edges,visibleNodeIds:visibleIds,width:root.width!,height:root.height!};
 }

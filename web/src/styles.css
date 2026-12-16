@@ -626,3 +626,35 @@ button.active {
   gap: 6px;
   z-index: 10;
 }
+
+.workspace:not(.has-panel) {grid-template-columns:1fr}
+.workspace:not(.has-panel) .sidebar {display:none}
+.workspace.has-panel {grid-template-columns:minmax(0,1fr) min(370px,45vw)}
+.panel-top,.actions {display:flex;align-items:center;gap:8px}
+.panel-top{justify-content:space-between;padding:10px 15px;border-bottom:1px solid var(--border)}
+.actions{margin:12px 0;flex-wrap:wrap}
+button.primary{background:#79e1c6;color:#0b2423;border-color:transparent;font-weight:600}
+button:disabled{cursor:default;opacity:.48}
+.confirm{padding:12px;border:1px solid #a47848;border-radius:8px;line-height:1.6}
+summary{cursor:pointer;color:var(--muted)}
+.node-content{margin:0 10px 8px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;cursor:text;color:#d4e6ed;line-height:19px;font:13px/19px ui-monospace,Consolas,monospace}
+.node-content.text{font:13px/19px "Segoe UI",sans-serif}
+.node-card .node-content{max-height:156px;overflow:auto;scrollbar-width:thin;scrollbar-color:#425367 transparent;overscroll-behavior:contain}
+.node-card .node-content.yaml{color:#9de2d2;max-height:none}
+.node-head {font-size:14px}
+.node-title{font-size:14px;letter-spacing:.01em}
+.model-name{font-size:12px;margin:2px 10px 8px;color:#d6bddf}
+.node-card{overflow:visible}
+.node-head{border-radius:8px 8px 0 0}
+.sock{position:relative}
+.sock-dot{position:absolute;left:-13px}
+.right .sock-dot{left:auto;right:-13px}
+.sock-col.right .sock{justify-content:flex-end}
+.sock-col{gap:3px}
+.sock{height:16px}
+.sockets{padding:5px 8px}
+.node-content + .actions{margin-top:16px}
+.swatch-bar{height:22px}
+.node-card .swatch-bar{font-size:12px}
+.brand{letter-spacing:.05em;color:#91e5d8}
+.sidebar .node-content{margin:12px 0}

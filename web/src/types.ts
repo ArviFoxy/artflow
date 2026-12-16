@@ -155,7 +155,11 @@ export interface PinnedEntry {
   model: string;
 }
 
+export type ContentPreview = {kind:'color'; hex:string} | {kind:'yaml' | 'text'; text:string};
+
 export interface ProjectPayload {
+  paid_enabled: boolean;
+  node_previews: Record<string,Record<string,ContentPreview>>;
   project_id: string;
   default_target: string | null;
   owned_dirs: string[];
