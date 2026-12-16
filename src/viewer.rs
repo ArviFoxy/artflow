@@ -71,12 +71,13 @@ struct RunNodeRequest {
   request_digest: Option<String>,
 }
 
-/// Strictly enforces loopback same-origin checks, and allows POST ONLY on `/api/v1/run`
-/// (which additionally requires the per-launch `X-Artflow-Session` token).
+/// Reject foreign browser requests before extracting any command payload.
 async fn viewer_security_guard(req: axum::extract::Request, next: Next) -> Response {
   let method = req.method().clone();
   let path = req.uri().path().to_string();
-  let is_allowed_post = method == Method::POST && path == "/api/v1/run";
+  let is_allowed_post = method == Method::POST
+    && (path == "/api/v1/run"
+      || (path.starts_with("/api/v1/pipelines/") && path.ends_with("/source")));
   if method != Method::GET && method != Method::HEAD && !is_allowed_post {
     return (
       StatusCode::METHOD_NOT_ALLOWED,
@@ -214,16 +215,81 @@ async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
   }
 }
 
+async fn api_source(
+  State(state): State<Arc<ViewerState>>,
+  AxumPath((pipeline, node)): AxumPath<(String, String)>,
+) -> Response {
+  match state
+    .reload_project()
+    .and_then(|p| crate::editor::source(&p, &pipeline, &node))
+  {
+    Ok(source) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(source)).into_response(),
+    Err(e) => (
+      StatusCode::BAD_REQUEST,
+      axum::Json(json!({"error":e.to_string()})),
+    )
+      .into_response(),
+  }
+}
+
+async fn api_save_source(
+  State(state): State<Arc<ViewerState>>,
+  AxumPath((pipeline, node)): AxumPath<(String, String)>,
+  headers: HeaderMap,
+  axum::Json(edit): axum::Json<crate::editor::Edit>,
+) -> Response {
+  if !authorized(&state, &headers) {
+    return (
+      StatusCode::FORBIDDEN,
+      "Refresh the viewer to renew this session",
+    )
+      .into_response();
+  }
+  let Ok(guard) = state.run_lock.clone().try_lock_owned() else {
+    return (
+      StatusCode::CONFLICT,
+      "Wait for the current operation to finish",
+    )
+      .into_response();
+  };
+  match tokio::task::spawn_blocking(move || -> Result<()> {
+    let _guard = guard;
+    let project = state.reload_project()?;
+    crate::editor::save(&project, &pipeline, &node, edit)?;
+    let _ = state
+      .store
+      .append_event("source_saved", &pipeline, None, Some(&node), json!({}));
+    Ok(())
+  })
+  .await
+  {
+    Ok(Ok(())) => axum::Json(json!({"committed":true})).into_response(),
+    Ok(Err(e)) => (
+      StatusCode::CONFLICT,
+      axum::Json(json!({"error":e.to_string()})),
+    )
+      .into_response(),
+    Err(_) => (
+      StatusCode::INTERNAL_SERVER_ERROR,
+      "Save interrupted. Check the source file.",
+    )
+      .into_response(),
+  }
+}
+
+fn authorized(state: &ViewerState, headers: &HeaderMap) -> bool {
+  headers
+    .get("x-artflow-session")
+    .and_then(|h| h.to_str().ok())
+    == Some(state.session_token.as_str())
+}
+
 async fn api_run_node(
   State(state): State<Arc<ViewerState>>,
   headers: HeaderMap,
   axum::Json(req): axum::Json<RunNodeRequest>,
 ) -> Response {
-  let provided = headers
-    .get("x-artflow-session")
-    .and_then(|v| v.to_str().ok())
-    .unwrap_or("");
-  if provided != state.session_token {
+  if !authorized(&state, &headers) {
     return (
       StatusCode::FORBIDDEN,
       axum::Json(json!({ "error": "Invalid or missing X-Artflow-Session token" })),
@@ -351,10 +417,7 @@ async fn api_preps(
   }
 }
 
-async fn api_diff(
-  State(state): State<Arc<ViewerState>>,
-  Query(q): Query<DiffQuery>,
-) -> Response {
+async fn api_diff(State(state): State<Arc<ViewerState>>, Query(q): Query<DiffQuery>) -> Response {
   let proj = match state.reload_project() {
     Ok(p) => p,
     Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -478,7 +541,12 @@ async fn api_events_sse(
             continue;
           };
           if tx
-            .send(Ok(Event::default().id(ev.seq.to_string()).event("artflow").data(data)))
+            .send(Ok(
+              Event::default()
+                .id(ev.seq.to_string())
+                .event("artflow")
+                .data(data),
+            ))
             .await
             .is_err()
           {
@@ -603,6 +671,10 @@ pub fn build_router_with_secret(
   Router::new()
     .route("/api/v1/project", get(api_project))
     .route("/api/v1/run", post(api_run_node))
+    .route(
+      "/api/v1/pipelines/{pipeline_id}/nodes/{node_id}/source",
+      get(api_source).post(api_save_source),
+    )
     .route("/api/v1/runs", get(api_runs))
     .route("/api/v1/runs/{run_id}", get(api_run_detail))
     .route("/api/v1/attempts", get(api_attempts))

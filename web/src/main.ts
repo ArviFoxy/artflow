@@ -81,7 +81,7 @@ export class ArtflowApp extends LitElement {
 
   private sse: EventSource | null = null;
   private onKeyDownBound = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !this.editing) {
       this.sidebarTab = 'inspector';
       this.selectedNodeId = null;
     }
@@ -201,7 +201,7 @@ export class ArtflowApp extends LitElement {
       next.delete(ev.node_id);
       this.runningNodes = next;
     } else if (
-      ev.kind === 'run_finished' || ev.kind === 'run_failed' ||
+      ev.kind === 'run_finished' || ev.kind === 'run_failed' || ev.kind === 'source_saved' ||
       ev.kind === 'prep_created' ||
       ev.kind === 'attempt_finalized' ||
       ev.kind === 'pin_updated'
@@ -562,6 +562,29 @@ export class ArtflowApp extends LitElement {
     ${this.busy || this.runMessage ? html`<p role="status">${this.busy?'Running...':this.runMessage}</p>`:nothing}`;
   }
 
+  @state() private editing: ResolvedNode | null = null;
+  private async openEditor(node:ResolvedNode) {
+    await import('./source-editor');
+    this.confirmation = null;
+    this.editing = node;
+  }
+  private editActions(node: ResolvedNode, pipe:ResolvedPipeline) {
+    if(this.snapshot) return nothing;
+    const sources = node.uses === 'text.concat@1'
+      ? node.bindings.parts.map(ref=>pipe.nodes[ref.node]).filter(n=>n.uses==='core.load_text@1')
+      : [node];
+    return sources.map(n=>{
+      const label=n.uses==='core.load_text@1'?'Edit '+n.title
+        : n.uses==='core.load_yaml@1' ? (this.content(n)?.kind==='color'?'Edit color':'Edit YAML')
+        : n.execution_class!=='loader' && Object.keys(n.params).length ? 'Edit parameters' : null;
+      if(!label) return nothing;
+      return html`<button class="edit-source" ?disabled=${this.busy} @click=${()=>this.openEditor(n)}>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+          <path d="m15 5 4 4M4 16 17 3a2.8 2.8 0 0 1 4 4L8 20l-5 1z"/>
+        </svg>${label}</button>`;
+    });
+  }
+
   private renderInspector(pipe: ResolvedPipeline | null, run: RunRecord | null) {
     if (!pipe) return html`<div class="section">No pipeline loaded.</div>`;
     const node = this.selectedNodeId ? pipe.nodes[this.selectedNodeId] : null;
@@ -581,6 +604,7 @@ export class ArtflowApp extends LitElement {
             ? html`<span class="status-chip ${rec.status}">${rec.status.replace('_', ' ')}</span>`
             : nothing}
         </div>
+        ${this.editActions(node,pipe)}
         ${this.renderContent(node)}
         ${this.renderRun(node)}
         ${previewUrl
@@ -891,6 +915,19 @@ export class ArtflowApp extends LitElement {
                 : this.renderHistory()}
             </div>
           </aside>
+          ${this.editing ? html`<source-editor
+            .endpoint=${`/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(this.editing.id)}/source`}
+            .heading=${this.editing.title}
+            .swatches=${Object.entries(this.project?.node_previews[this.selectedPipeline]??{}).flatMap(([id,c])=>
+              c.kind==='color'?[{hex:c.hex,label:pipe?.nodes[id]?.title??id}]:[])}
+            @dismiss=${()=>this.editing=null}
+            @saved=${(e:CustomEvent)=>{
+              this.editing=null;
+              this.runMessage='Committed '+e.detail;
+              this.confirmation=null;
+              void this.loadAll();
+            }}
+          ></source-editor>` : nothing}
         </div>
       </div>
     `;

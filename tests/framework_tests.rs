@@ -605,6 +605,84 @@ fn viewer_serves_artifacts_and_restricts_runs_to_the_local_session() {
     );
     assert_eq!(post(&base, token, "paint").status().as_u16(), 400);
     assert_eq!(post(&base, token, "thumb").status().as_u16(), 200);
+    // Separate repository and index. Never depend on the developer's Git identity.
+    let git = |args: &[&str]| {
+      let output = std::process::Command::new("git")
+        .current_dir(tmp.path())
+        .args(args)
+        .output()
+        .unwrap();
+      assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+      );
+      String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["config", "core.autocrlf", "false"]);
+    let path = tmp.path().join("emblem/pipeline.yml");
+    let recipe=fs::read_to_string(&path).unwrap().replace("  source:\n", "  color:\n    uses: core.load_yaml@1\n    with: { file: palette.yml, key: first }\n  source:\n");
+    fs::write(&path, &recipe).unwrap();
+    let palette = tmp.path().join("emblem/palette.yml");
+    fs::write(&palette, "first: \"#000000\" # my color\r\nnext: red\r\n").unwrap();
+    git(&["add", "emblem"]);
+    git(&["commit", "-qm", "Fixture"]);
+    git(&["add", "artflow.yml"]);
+    let url = |id: &str| format!("{base}/api/v1/pipelines/emblem/nodes/{id}/source");
+    let read = |id: &str| {
+      agent
+        .get(&url(id))
+        .call()
+        .unwrap()
+        .into_body()
+        .read_json::<serde_json::Value>()
+        .unwrap()
+    };
+    let save = |id: &str, rev: &serde_json::Value, value: serde_json::Value, session: &str| {
+      agent
+        .post(&url(id))
+        .header("Origin", &base)
+        .header("X-Artflow-Session", session)
+        .send_json(json!({"revision":rev,"value":value}))
+        .unwrap()
+        .status()
+        .as_u16()
+    };
+    let text = read("guide");
+    assert_eq!(save("guide", &text["revision"], json!("New"), "bad"), 403);
+    assert_eq!(save("guide", &text["revision"], json!("New"), token), 200);
+    assert_eq!(save("guide", &text["revision"], json!("stale"), token), 409);
+    assert_eq!(read("guide")["value"], "New");
+    assert_eq!(
+      git(&["diff", "--name-only", "HEAD~", "HEAD"]),
+      "emblem/guide.txt"
+    );
+    let c = read("color");
+    assert_eq!(save("color", &c["revision"], json!("#abcdef"), token), 200);
+    assert_eq!(
+      fs::read_to_string(&palette).unwrap(),
+      "first: \"#abcdef\" # my color\r\nnext: red\r\n"
+    );
+    let mut thumb = read("thumb");
+    thumb["value"]["width"] = json!(7);
+    assert_eq!(
+      save("thumb", &thumb["revision"], thumb["value"].clone(), token),
+      200
+    );
+    assert_eq!(
+      fs::read_to_string(&path).unwrap(),
+      recipe.replace("width: 8", "width: 7")
+    );
+    assert_eq!(git(&["diff", "--cached", "--name-only"]), "artflow.yml");
+    assert_eq!(git(&["rev-list", "--count", "HEAD"]), "4");
+    fs::write(&palette, "first: blue\n").unwrap();
+    let dirty = read("color");
+    assert_eq!(save("color", &dirty["revision"], json!("red"), token), 409);
+    assert_eq!(fs::read_to_string(palette).unwrap(), "first: blue\n");
     server.abort();
   });
 }

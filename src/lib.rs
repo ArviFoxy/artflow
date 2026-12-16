@@ -1,4 +1,5 @@
 pub mod cli;
+mod editor;
 pub mod engine;
 pub mod error;
 pub mod graph;

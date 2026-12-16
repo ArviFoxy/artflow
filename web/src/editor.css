@@ -1,0 +1,63 @@
+.edit-dialog {
+  margin:auto; padding:0; border:1px solid #39414e; border-radius:20px;
+  width:min(754px,94vw); max-height:94dvh; color:#eef1f6; background:#181c23;
+  box-shadow:0 32px 96px #000a; scrollbar-width:thin;
+}
+.edit-dialog::backdrop {background:#070910a8;backdrop-filter:blur(7px)}
+.edit-dialog header,.edit-dialog footer {display:flex;align-items:center;gap:10px;padding:18px 24px}
+.edit-dialog header {justify-content:space-between;border-bottom:1px solid #ffffff10}
+.edit-dialog header strong {font-size:18px;letter-spacing:-.4px;font-weight:600}
+.edit-dialog header button {font-size:20px;background:none;border:0}
+.edit-dialog footer {justify-content:flex-end;border-top:1px solid #ffffff10}
+.edit-dialog footer button {min-height:36px;padding:0 18px}
+.edit-dialog .source-file {color:#9fa9b8;font-size:12px;margin-top:5px}
+.edit-dialog [role=alert] {padding:0 24px;color:#ff9e94;overflow-wrap:anywhere}
+.edit-body textarea,.yaml-editor .cm-editor {display:block;width:100%;height:min(46vh,420px);
+  min-height:200px;outline:none;color:#e0e6ed;background:#13161c;border:0}
+.edit-body textarea {font:15px/1.7 "Segoe UI",sans-serif;padding:22px 26px;resize:vertical}
+.yaml-editor .cm-editor {display:flex;font-size:15px}
+.yaml-editor .cm-scroller {overflow:auto}
+.yaml-editor .cm-content {padding:18px 0;line-height:1.6}
+.yaml-editor .cm-gutters {background:#181c23}
+.edit-body details{padding:12px 24px}
+.edit-diff {white-space:pre-wrap;max-height:22vh;overflow:auto;line-height:1.55;color:#a9b4c2}
+.edit-diff span {display:block}
+.edit-diff .add{color:#95ebba;background:#1b392c}
+.edit-diff .del{color:#feaab0;background:#432730}
+.studio {display:grid;grid-template-columns:328px 1fr;gap:24px;padding:24px 26px 26px 16px;
+  background:radial-gradient(ellipse at 24% 40%,color-mix(in srgb,var(--chosen) 8%,transparent),transparent 56%)}
+.wheel-pane {display:flex;align-items:center;justify-content:space-between;flex-direction:column;gap:26px;padding-top:16px}
+.wheel {position:relative;isolation:isolate}
+.wheel::before {content:"";position:absolute;inset:-15px auto auto -15px;width:294px;height:294px;
+  background:repeating-conic-gradient(#ffffff55 0 .4deg,transparent .4deg 3deg);
+  mask:radial-gradient(circle,transparent 67%,black 67.5% 70%,transparent 70.4%);z-index:-1}
+.wheel svg {display:block}
+.palette,.color-tools,.harmonies,.ramp,.channel,.color-pair {display:flex;align-items:center}
+.palette {max-width:300px;flex-wrap:wrap;gap:8px;color:#aab3c1;font-size:12px;min-height:32px}
+.palette span{margin-left:6px}
+.palette button,.ramp button {padding:0;border:none;min-height:0}
+.palette button {width:23px;height:23px;border-radius:50%;box-shadow:0 0 0 1px #ffffff2a inset}
+.palette button:hover,.ramp button:hover {outline:2px solid white;outline-offset:2px;z-index:1}
+.mix-pane {min-width:0}
+.color-pair {border-radius:12px;overflow:hidden}
+.color-pair>* {height:110px;display:flex;align-items:end;justify-content:start;flex:1;border-radius:0;
+  padding:14px;font-size:12px;font-weight:600;border:none}
+.color-tools {gap:8px;margin:16px 0 20px}
+.color-tools button,.color-tools select {height:34px}
+.studio input:not([type=range]) {background:#101318;border:1px solid #323943;
+  border-radius:7px;padding:7px;color:#e8ebf1;font:13px/18px Consolas,monospace}
+.studio input[aria-invalid=true]{border-color:#f9848c}
+.studio .hex-field {width:105px;text-transform:uppercase;letter-spacing:1.2px;text-align:center}
+.channel {display:grid;grid-template-columns:70px minmax(70px,1fr) 62px;gap:12px;margin-top:8px;color:#b6bfcd;font-size:13px}
+.channel input[type=range] {appearance:none;height:10px;width:100%;margin:0;border-radius:6px;cursor:pointer}
+.channel input[type=range]::-webkit-slider-thumb {appearance:none;border-radius:50%;border:3px solid white;
+  width:17px;height:17px;box-shadow:0 0 0 1px #0005,0 2px 6px #0007}
+.channel input[type=number] {width:100%;text-align:center;appearance:textfield}
+.channel input::-webkit-inner-spin-button {appearance:none}
+.harmonies {gap:14px;margin:19px 0 11px}
+.harmonies button {color:#929daf;font-size:12px;background:none;padding:0;border:0;min-height:20px}
+.harmonies button:hover,.harmonies button.active {background:none;color:#eff4fa}
+.ramp button {height:33px;flex:1;border-radius:0}
+.ramp button:first-child {border-radius:7px 0 0 7px}
+.ramp button:last-child {border-radius:0 7px 7px 0}
+@media(max-width:740px){.studio{grid-template-columns:1fr;padding:20px}.edit-dialog{max-width:450px}}

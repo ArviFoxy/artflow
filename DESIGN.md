@@ -171,13 +171,15 @@ artflow verify --locked --offline       rebuild every owned target offline and v
 
 ## Viewer and execution
 
-The Lit viewer reads the resolved graph from Rust. Edit the YAML in Git. The canvas has no independent copy of the recipe. Set `hidden: true` on a node to collapse it by default. The eye reveals the intermediate steps. Dotted connections represent paths through hidden nodes. ELK arranges the group interiors, then routes between frames at their exact boundary ports.
+The Lit viewer reads the resolved graph from Rust. The canvas has no independent copy of the recipe. Select a text, color, YAML or parameter node to edit its tracked source. A composed prompt links to its constituent files. Set `hidden: true` on a node to collapse it by default. The eye reveals the intermediate steps. Dotted connections represent paths through hidden nodes. ELK arranges the group interiors, then routes between frames at their exact boundary ports.
 
 Select a node for its output and metadata. **Run** executes that node and reuses cached dependencies where possible. **Run with all dependencies** recomputes the local ancestor graph. Both modes use the CLI engine. Upstream paid nodes require a matching pin. A saved run shows its own graph and recorded outputs. Return to live mode to run a node.
 
-The viewer binds to IPv4 loopback. Only `POST /api/v1/run` can initiate runs. It requires a matching loopback origin and a launch-specific session token. The server reads the optional Gemini key file once. The browser receives only a capability flag. Selecting a provider prepares the ordered inputs and prompt for review. Explicit confirmation rechecks the request digest, consumes the preparation once and archives the attempt under the same hourly limit as the CLI.
+The viewer binds to IPv4 loopback. Only `POST /api/v1/run` can initiate runs. The other command is a POST to the node's source endpoint for **Save & commit**. It requires a matching loopback origin and a launch-specific session token. The server reads the optional Gemini key file once. The browser receives only a capability flag. Selecting a provider prepares the ordered inputs and prompt for review. Explicit confirmation rechecks the request digest, consumes the preparation once and archives the attempt under the same hourly limit as the CLI.
 
-These checks prevent accidental requests and cross-origin browser submissions. A process running as the same user can obtain the viewer token. Leave the key file option off when running untrusted automation. Keep the credential outside the repository.
+The editor uses CodeMirror for YAML and iro.js with Color.js for color selection. The server resolves the source from the pipeline and node IDs. A save checks the source revision, the tracked file and its Git status, then commits just that file in the loaded repository. The browser edits one text file or the values of a declared YAML section at a time. A YAML syntax tree locates scalar ranges so comments and other fields stay intact. Changes to keys, array lengths and graph wiring belong in the recipe. A failed commit restores the original content if the file still matches the attempted edit. Saving never runs the provider.
+
+These checks prevent accidental requests and cross-origin browser submissions. A process running as the same user can obtain the viewer token. Run the viewer only for trusted local sessions. Leave the key file option off when running untrusted automation. Keep the credential outside the repository.
 
 ## Delivery slices and deferred scope
 
