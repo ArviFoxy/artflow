@@ -67,7 +67,7 @@ fn clean_display_path(p: &Path) -> String {
 
 /// Captures Git worktree, branch, commit, dirty file diffs, and NODE CODE CHANGED detection.
 pub fn collect_git_provenance(repo_root: &Path) -> GitProvenance {
-  let run_git = |args: &[&str]| -> Option<String> {
+  let run_git_raw = |args: &[&str]| -> Option<String> {
     let out = Command::new("git")
       .arg("-C")
       .arg(repo_root)
@@ -75,15 +75,18 @@ pub fn collect_git_provenance(repo_root: &Path) -> GitProvenance {
       .output()
       .ok()?;
     if out.status.success() {
-      Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+      Some(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
       None
     }
   };
+  let run_git = |args: &[&str]| -> Option<String> {
+    run_git_raw(args).map(|s| s.trim().to_string())
+  };
 
   let branch = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "detached".into());
   let commit = run_git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "uncommitted".into());
-  let porcelain = run_git(&["status", "--porcelain"]).unwrap_or_default();
+  let porcelain = run_git_raw(&["status", "--porcelain"]).unwrap_or_default();
 
   let mut dirty_files = Vec::new();
   let mut node_code_changed = false;

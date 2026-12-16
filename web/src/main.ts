@@ -1,6 +1,12 @@
 import { LitElement, html, nothing, svg } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import './styles.css';
+import {
+  runElkLayout,
+  type ElkLayoutResult,
+  type NodeSize,
+  type PositionedNode,
+} from './layout';
 import type {
   AttemptRecord,
   NodeRunRecord,
@@ -12,11 +18,8 @@ import type {
   StoreEvent,
 } from './types';
 
-const COL_WIDTH = 324;
-const ROW_HEIGHT = 272;
-const CARD_WIDTH = 248;
-const PAD_X = 48;
-const PAD_Y = 48;
+const BASE_CARD_W = 220;
+const WIDE_CARD_W = 390;
 
 function socketColor(vt: unknown): string {
   if (vt === 'image') return '#38bdf8';
@@ -29,16 +32,17 @@ function socketColor(vt: unknown): string {
   return '#94a3b8';
 }
 
-function nodePos(node: ResolvedNode): { x: number; y: number } {
-  return {
-    x: PAD_X + node.layout_col * COL_WIDTH,
-    y: PAD_Y + node.layout_row * ROW_HEIGHT,
-  };
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return `rgba(148,163,184,${alpha})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
 @customElement('artflow-app')
 export class ArtflowApp extends LitElement {
-  // Use light DOM so our single stylesheet applies cleanly without shadow duplication.
   protected createRenderRoot() {
     return this;
   }
@@ -53,14 +57,20 @@ export class ArtflowApp extends LitElement {
   @state() private sidebarTab: 'inspector' | 'history' = 'inspector';
   @state() private sseConnected = false;
   @state() private runningNodes: Set<string> = new Set();
+  @state() private showHidden = false;
+  @state() private layout: ElkLayoutResult | null = null;
+  @state() private layoutError: string | null = null;
+  private layoutVersion = 0;
 
-  // Local read-only display state (pan, zoom, preview background, comparison).
-  @state() private panX = 16;
-  @state() private panY = 16;
-  @state() private zoom = 0.78;
+  @state() private panX = 24;
+  @state() private panY = 24;
+  @state() private zoom = 0.65;
   @state() private dragging = false;
   private dragStartX = 0;
   private dragStartY = 0;
+  private pointerDownX = 0;
+  private pointerDownY = 0;
+  private hasAutoFitted = false;
 
   @state() private previewScale: 'fit' | '1x' | '2x' | '4x' | '8x' = 'fit';
   @state() private previewBg: 'checker' | 'dark' | 'light' | 'game' = 'checker';
@@ -69,15 +79,22 @@ export class ArtflowApp extends LitElement {
   @state() private diffMetrics: Record<string, unknown> | null = null;
 
   private sse: EventSource | null = null;
+  private onKeyDownBound = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && this.selectedNodeId) {
+      this.selectedNodeId = null;
+    }
+  };
 
   connectedCallback() {
     super.connectedCallback();
+    window.addEventListener('keydown', this.onKeyDownBound);
     void this.loadAll();
     this.connectSse();
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
+    window.removeEventListener('keydown', this.onKeyDownBound);
     this.sse?.close();
   }
 
@@ -108,7 +125,6 @@ export class ArtflowApp extends LitElement {
       this.preps = data.preps;
     }
 
-    // Honor URL deep-links `/runs/<id>` or `/attempts/<id>`.
     const path = window.location.pathname;
     const runMatch = path.match(/^\/runs\/([^/]+)/);
     if (runMatch && !this.activeRunId) {
@@ -122,6 +138,36 @@ export class ArtflowApp extends LitElement {
       const pipeRun = this.runs.find((r) => r.pipeline_id === this.selectedPipeline) ?? this.runs[0];
       this.activeRunId = pipeRun.run_id;
       this.selectedPipeline = pipeRun.pipeline_id;
+    }
+
+    await this.recomputeLayout(!this.hasAutoFitted);
+  }
+
+  private async recomputeLayout(autoFit = false) {
+    const pipe = this.activePipelineGraph();
+    if (!pipe) {
+      this.layout = null;
+      return;
+    }
+    const run = this.activeRun();
+    const sizes: Record<string, NodeSize> = {};
+    for (const id of pipe.topo_order) {
+      sizes[id] = this.estimateNodeSize(pipe.nodes[id], run);
+    }
+    const ver = ++this.layoutVersion;
+    try {
+      const res = await runElkLayout(pipe, sizes, this.showHidden);
+      if (ver !== this.layoutVersion) return;
+      this.layout = res;
+      this.layoutError = null;
+      if (autoFit) {
+        await this.updateComplete;
+        this.fitGraph();
+        this.hasAutoFitted = true;
+      }
+    } catch (err) {
+      if (ver !== this.layoutVersion) return;
+      this.layoutError = String(err);
     }
   }
 
@@ -138,7 +184,7 @@ export class ArtflowApp extends LitElement {
         const msg = JSON.parse((ev as MessageEvent).data) as StoreEvent;
         this.handleEvent(msg);
       } catch {
-        // Ignore malformed event frames.
+        // Ignore malformed frames.
       }
     });
     es.onerror = () => {
@@ -183,10 +229,26 @@ export class ArtflowApp extends LitElement {
 
   private activePipelineGraph(): ResolvedPipeline | null {
     const run = this.activeRun();
+    const livePipe = this.project?.pipelines[this.selectedPipeline] ?? null;
     if (run && run.pipeline_id === this.selectedPipeline) {
+      // Carry over display-only group/hidden metadata from live YAML when inspecting older runs.
+      if (livePipe) {
+        const mergedNodes: Record<string, ResolvedNode> = {};
+        for (const [id, n] of Object.entries(run.graph.nodes)) {
+          const live = livePipe.nodes[id];
+          mergedNodes[id] = live
+            ? {
+                ...n,
+                group: live.group,
+                hidden: live.hidden,
+              }
+            : n;
+        }
+        return { ...run.graph, groups: livePipe.groups, nodes: mergedNodes };
+      }
       return run.graph;
     }
-    return this.project?.pipelines[this.selectedPipeline] ?? null;
+    return livePipe;
   }
 
   private selectRun(run: RunRecord) {
@@ -196,6 +258,7 @@ export class ArtflowApp extends LitElement {
     this.diffSheetSha = null;
     this.diffMetrics = null;
     window.history.replaceState({}, '', `/runs/${run.run_id}`);
+    void this.recomputeLayout(false);
   }
 
   private async runComparison(otherRunId: string) {
@@ -217,9 +280,95 @@ export class ArtflowApp extends LitElement {
     }
   }
 
+  private nodePreviewUrl(node: ResolvedNode, rec: NodeRunRecord | undefined): string | null {
+    if (rec?.preview_png_sha256) {
+      return `/api/v1/blobs/${rec.preview_png_sha256}/png`;
+    }
+    if (node.uses === 'core.load_png@1' && this.selectedPipeline) {
+      return `/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(node.id)}/source-png`;
+    }
+    for (const r of this.runs) {
+      if (r.pipeline_id === this.selectedPipeline) {
+        const hit = r.nodes[node.id]?.preview_png_sha256;
+        if (hit) return `/api/v1/blobs/${hit}/png`;
+      }
+    }
+    return null;
+  }
+
+  private nodeColorSwatch(node: ResolvedNode, run: RunRecord | null): string | null {
+    // Check if downstream shade node reported `base_color` or if this loader node has a hex color.
+    if (node.uses !== 'core.load_yaml@1') return null;
+    const key = node.params['key'];
+    if (typeof key !== 'string') return null;
+    const pipe = this.activePipelineGraph();
+    if (!pipe || !run) return null;
+    for (const edge of pipe.edges) {
+      if (edge.from_node === node.id) {
+        const bc = run.nodes[edge.to_node]?.metrics['base_color'];
+        if (typeof bc === 'string' && bc.startsWith('#')) return bc;
+      }
+    }
+    return null;
+  }
+
+  private estimateNodeSize(node: ResolvedNode, run: RunRecord | null): NodeSize {
+    const rec = run?.nodes[node.id];
+    const hasImg = this.nodePreviewUrl(node, rec) !== null;
+    const openPrep = this.preps.find(
+      (p) => p.pipeline_id === this.selectedPipeline && p.node_id === node.id
+    );
+    const hasSwatch = this.nodeColorSwatch(node, run) !== null;
+    const isWide =
+      node.uses === 'image.grid@1' ||
+      node.uses === 'image.scale_sheet@1' ||
+      node.uses === 'image.diff@1';
+    const isRef = node.uses === 'core.load_png@1';
+    const w = isWide ? WIDE_CARD_W : isRef ? 168 : BASE_CARD_W;
+    const sockRows = Math.max(node.inputs.length, node.outputs.length, 1);
+    const headerAndSocks = 28 + 10 + sockRows * 19;
+    let thumbH = 0;
+    if (hasImg) {
+      if (isWide) {
+        thumbH = 248;
+      } else if (isRef) {
+        thumbH = 132;
+      } else if (node.uses === 'image.resize@1') {
+        thumbH = 104;
+      } else {
+        thumbH = 176;
+      }
+    }
+    let extra = 0;
+    if (hasImg) extra += thumbH + 8;
+    if (hasSwatch) extra += 26;
+    if (openPrep) extra += 82;
+    return { w, h: headerAndSocks + extra, thumbH };
+  }
+
+  private zoomAround(nextZoomRaw: number, anchorX: number, anchorY: number) {
+    const nextZoom = Math.max(0.18, Math.min(2.5, nextZoomRaw));
+    const ratio = nextZoom / this.zoom;
+    this.panX = anchorX - (anchorX - this.panX) * ratio;
+    this.panY = anchorY - (anchorY - this.panY) * ratio;
+    this.zoom = nextZoom;
+  }
+
+  private zoomCenter(factor: number) {
+    const wrap = this.querySelector('.canvas-wrap') as HTMLElement | null;
+    if (!wrap) {
+      this.zoom = Math.max(0.18, Math.min(2.5, this.zoom * factor));
+      return;
+    }
+    const rect = wrap.getBoundingClientRect();
+    this.zoomAround(this.zoom * factor, rect.width / 2, rect.height / 2);
+  }
+
   private onCanvasMouseDown(e: MouseEvent) {
     if ((e.target as HTMLElement).closest('.node-card')) return;
     this.dragging = true;
+    this.pointerDownX = e.clientX;
+    this.pointerDownY = e.clientY;
     this.dragStartX = e.clientX - this.panX;
     this.dragStartY = e.clientY - this.panY;
   }
@@ -230,26 +379,13 @@ export class ArtflowApp extends LitElement {
     this.panY = e.clientY - this.dragStartY;
   }
 
-  private onCanvasMouseUp() {
+  private onCanvasMouseUp(e: MouseEvent) {
+    if (!this.dragging) return;
     this.dragging = false;
-  }
-
-  private zoomAround(nextZoomRaw: number, anchorX: number, anchorY: number) {
-    const nextZoom = Math.max(0.2, Math.min(2.5, nextZoomRaw));
-    const ratio = nextZoom / this.zoom;
-    this.panX = anchorX - (anchorX - this.panX) * ratio;
-    this.panY = anchorY - (anchorY - this.panY) * ratio;
-    this.zoom = nextZoom;
-  }
-
-  private zoomCenter(factor: number) {
-    const wrap = this.querySelector('.canvas-wrap') as HTMLElement | null;
-    if (!wrap) {
-      this.zoom = Math.max(0.2, Math.min(2.5, this.zoom * factor));
-      return;
+    const moved = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
+    if (moved < 5 && !(e.target as HTMLElement).closest('.node-card') && !(e.target as HTMLElement).closest('.canvas-hud')) {
+      this.selectedNodeId = null;
     }
-    const rect = wrap.getBoundingClientRect();
-    this.zoomAround(this.zoom * factor, rect.width / 2, rect.height / 2);
   }
 
   private onCanvasWheel(e: WheelEvent) {
@@ -264,75 +400,55 @@ export class ArtflowApp extends LitElement {
   }
 
   private fitGraph() {
-    this.panX = 16;
-    this.panY = 16;
-    this.zoom = 0.72;
+    const layout = this.layout;
+    const wrap = this.querySelector('.canvas-wrap') as HTMLElement | null;
+    if (!layout || !wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const pad = 24;
+    const sx = (rect.width - pad * 2) / layout.width;
+    const sy = (rect.height - pad * 2) / layout.height;
+    const nextZoom = Math.max(0.2, Math.min(1.0, Math.min(sx, sy)));
+    this.zoom = nextZoom;
+    this.panX = Math.round((rect.width - layout.width * nextZoom) / 2);
+    this.panY = Math.round((rect.height - layout.height * nextZoom) / 2);
   }
 
-  private renderWires(pipe: ResolvedPipeline) {
-    let maxW = 1200;
-    let maxH = 800;
-    for (const n of Object.values(pipe.nodes)) {
-      const p = nodePos(n);
-      maxW = Math.max(maxW, p.x + CARD_WIDTH + 160);
-      maxH = Math.max(maxH, p.y + ROW_HEIGHT + 160);
-    }
-
+  private renderWires(layout: ElkLayoutResult, run: RunRecord | null) {
     return html`
-      <svg class="wires-svg" width="${maxW}" height="${maxH}">
-        ${pipe.edges.map((edge) => {
-          const from = pipe.nodes[edge.from_node];
-          const to = pipe.nodes[edge.to_node];
-          if (!from || !to) return nothing;
-          const fp = nodePos(from);
-          const tp = nodePos(to);
-          const outIdx = Math.max(
-            0,
-            from.outputs.findIndex((o) => o.name === edge.from_socket)
-          );
-          const inIdx = Math.max(
-            0,
-            to.inputs.findIndex((i) => i.name === edge.to_socket)
-          );
-          const x1 = fp.x + CARD_WIDTH;
-          const y1 = fp.y + 56 + outIdx * 18;
-          const x2 = tp.x;
-          const y2 = tp.y + 56 + inIdx * 18;
-          const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
-          const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-          const color = socketColor(edge.value_type);
+      <svg class="wires-svg" width="${layout.width}" height="${layout.height}">
+        ${layout.edges.map(({ edge, pathD, composed, viaHidden }) => {
+          if (!pathD) return nothing;
+          // Color edges yellow when the upstream producer (or any hidden node along the composed path) changed!
+          const fromRec = run?.nodes[edge.from_node];
+          const hiddenChanged = viaHidden.some((h) => run?.nodes[h]?.status === 'succeeded');
+          const hiddenFailed = viaHidden.some((h) => run?.nodes[h]?.status === 'failed');
+          const edgeChanged = fromRec?.status === 'succeeded' || hiddenChanged;
+          const color = hiddenFailed
+            ? '#ef4444'
+            : edgeChanged
+              ? '#facc15'
+              : socketColor(edge.value_type);
+
           const isRelated =
             !this.selectedNodeId ||
             edge.from_node === this.selectedNodeId ||
             edge.to_node === this.selectedNodeId;
           const strokeWidth =
-            this.selectedNodeId && isRelated ? 3 : 2;
-          const strokeOpacity = isRelated ? 0.85 : 0.2;
-          return svg`<path d="${d}" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-opacity="${strokeOpacity}" />`;
+            this.selectedNodeId && isRelated ? 3.2 : edgeChanged ? 2.6 : 1.9;
+          const strokeOpacity = isRelated ? (edgeChanged ? 0.95 : 0.65) : 0.14;
+          const dash = composed ? '6 5' : 'none';
+          return svg`<path d="${pathD}" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-opacity="${strokeOpacity}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round">${
+            composed ? svg`<title>Composed via hidden: ${viaHidden.join(' -> ')}</title>` : nothing
+          }</path>`;
         })}
       </svg>
     `;
   }
 
-  private nodePreviewUrl(node: ResolvedNode, rec: NodeRunRecord | undefined): string | null {
-    if (rec?.preview_png_sha256) {
-      return `/api/v1/blobs/${rec.preview_png_sha256}/png`;
-    }
-    if (node.uses === 'core.load_png@1' && this.selectedPipeline) {
-      return `/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(node.id)}/source-png`;
-    }
-    // Fall back to the latest run that actually executed this node (e.g. sprites/normals/prep nodes).
-    for (const r of this.runs) {
-      if (r.pipeline_id === this.selectedPipeline) {
-        const hit = r.nodes[node.id]?.preview_png_sha256;
-        if (hit) return `/api/v1/blobs/${hit}/png`;
-      }
-    }
-    return null;
-  }
-
-  private renderNodeCard(node: ResolvedNode, rec: NodeRunRecord | undefined) {
-    const pos = nodePos(node);
+  private renderNodeCard(node: ResolvedNode, rect: PositionedNode | undefined, run: RunRecord | null) {
+    if (!rect) return nothing;
+    const rec = run?.nodes[node.id];
     const isRunning = this.runningNodes.has(node.id);
     const openPrep = this.preps.find(
       (p) => p.pipeline_id === this.selectedPipeline && p.node_id === node.id
@@ -344,25 +460,27 @@ export class ArtflowApp extends LitElement {
         : rec?.status ?? 'idle';
 
     const selected = this.selectedNodeId === node.id;
-    const changes = (rec?.change_reasons ?? []).filter((r) => r !== 'unchanged' && r !== 'new');
+    const isChangedRoot =
+      rec?.status === 'succeeded' &&
+      node.execution_class === 'loader' &&
+      (rec.change_reasons ?? []).some((r) => r.startsWith('changed'));
     const catClass = `cat-${node.category.toLowerCase()}`;
-
     const previewUrl = this.nodePreviewUrl(node, rec);
+    const swatch = this.nodeColorSwatch(node, run);
+
     return html`
       <div
-        class="node-card status-${status} ${selected ? 'selected' : ''}"
-        style="left:${pos.x}px; top:${pos.y}px;"
-        @click=${() => {
+        class="node-card status-${status} ${selected ? 'selected' : ''} ${isChangedRoot ? 'changed-root' : ''} ${node.hidden ? 'hidden-node-revealed' : ''}"
+        style="left:${rect.x}px; top:${rect.y}px; width:${rect.w}px;"
+        @click=${(e: MouseEvent) => {
+          e.stopPropagation();
           this.selectedNodeId = node.id;
           this.sidebarTab = 'inspector';
         }}
       >
         <div class="node-head ${catClass}">
-          <span class="node-title" title="${node.title}">${node.title}</span>
-          <span class="status-chip ${status}">${status.replace('_', ' ')}</span>
-        </div>
-        <div class="node-uses">
-          ${node.uses}${rec ? ` · ${rec.elapsed_ms}ms` : ''}
+          <span class="node-title" title="${node.title} (${node.uses})">${node.title}</span>
+          <span class="status-dot ${status}" title="${status.replace('_', ' ')}"></span>
         </div>
 
         <div class="sockets">
@@ -388,15 +506,14 @@ export class ArtflowApp extends LitElement {
           </div>
         </div>
 
+        ${swatch
+          ? html`<div class="swatch-bar" style="background:${swatch};">${swatch}</div>`
+          : nothing}
+
         ${previewUrl
           ? html`
-              <div class="node-thumb-wrap">
-                <img
-                  class="node-thumb"
-                  src="${previewUrl}"
-                  alt="${node.title}"
-                  loading="lazy"
-                />
+              <div class="node-thumb-wrap" style="height:${rect.thumbH}px;">
+                <img class="node-thumb" src="${previewUrl}" alt="${node.title}" />
               </div>
             `
           : nothing}
@@ -414,20 +531,6 @@ export class ArtflowApp extends LitElement {
               </div>
             `
           : nothing}
-
-        ${changes.length > 0
-          ? html`
-              <div class="change-badges">
-                ${changes.slice(0, 3).map(
-                  (c) => html`
-                    <span class="delta-badge ${c.includes('NODE CODE') ? 'code' : ''}">
-                      Δ ${c}
-                    </span>
-                  `
-                )}
-              </div>
-            `
-          : nothing}
       </div>
     `;
   }
@@ -440,8 +543,9 @@ export class ArtflowApp extends LitElement {
         <div class="section">
           <h3>Inspector</h3>
           <p style="color:var(--muted); margin:0;">
-            Click any node card on the canvas to inspect full-resolution previews, pixel diffs,
-            quantitative metrics, parameters, and provenance.
+            Click any node on the canvas to inspect full-resolution previews, pixel diffs,
+            timing, metrics, and provenance. Press <strong>Esc</strong> or click the canvas
+            background to deselect.
           </p>
         </div>
         ${run?.provenance.dirty_files.length
@@ -468,17 +572,22 @@ export class ArtflowApp extends LitElement {
     const openPrep = this.preps.find(
       (p) => p.pipeline_id === this.selectedPipeline && p.node_id === node.id
     );
+    const previewUrl = this.nodePreviewUrl(node, rec);
     const imgStyle =
       this.previewScale === 'fit'
-        ? 'max-width:100%; max-height:290px; object-fit:contain;'
+        ? 'max-width:100%; max-height:310px; object-fit:contain;'
         : `width:auto; height:auto; transform:scale(${parseInt(this.previewScale, 10)}); image-rendering:pixelated; transform-origin:center;`;
 
-    const previewUrl = this.nodePreviewUrl(node, rec);
     return html`
       <div class="section">
-        <h3>${node.title} (${node.id})</h3>
-        <div class="mono" style="color:var(--muted); margin-bottom:6px;">
-          ${node.uses}${node.display_file ? ` · ${node.display_file}` : ''}
+        <div class="run-item-row" style="margin-bottom:4px;">
+          <h3 style="margin:0;">${node.title}</h3>
+          ${rec
+            ? html`<span class="status-chip ${rec.status}">${rec.status.replace('_', ' ')}</span>`
+            : nothing}
+        </div>
+        <div class="mono" style="color:var(--muted); margin-bottom:8px; font-size:11px;">
+          ${node.uses}${rec ? ` · ${rec.elapsed_ms} ms` : ''}${node.display_file ? ` · ${node.display_file}` : ''}
         </div>
         ${previewUrl
           ? html`
@@ -505,11 +614,7 @@ export class ArtflowApp extends LitElement {
                 )}
               </div>
               <div class="preview-box bg-${this.previewBg}">
-                <img
-                  src="${previewUrl}"
-                  style="${imgStyle}"
-                  alt="${node.title}"
-                />
+                <img src="${previewUrl}" style="${imgStyle}" alt="${node.title}" />
               </div>
             `
           : nothing}
@@ -613,9 +718,21 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
         <h3>Parameters & Provenance</h3>
         <table class="kv-table">
           <tr>
+            <td>Node ID</td>
+            <td class="mono">${node.id}</td>
+          </tr>
+          <tr>
             <td>Work key</td>
             <td class="mono">${rec?.work_key ? rec.work_key.slice(0, 16) : '-'}</td>
           </tr>
+          ${rec?.change_reasons.length
+            ? html`
+                <tr>
+                  <td>Change reason</td>
+                  <td class="mono">${rec.change_reasons.join(', ')}</td>
+                </tr>
+              `
+            : nothing}
           ${Object.entries(node.params).map(
             ([k, v]) => html`
               <tr>
@@ -683,7 +800,7 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
                   </div>
                   ${a.output_png_sha256
                     ? html`
-                        <div class="node-thumb-wrap" style="margin:6px 0 0; height:84px;">
+                        <div class="node-thumb-wrap" style="margin:6px 0 0; height:96px;">
                           <img
                             class="node-thumb"
                             src="/api/v1/blobs/${a.output_png_sha256}/png"
@@ -707,6 +824,7 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
     const pipe = this.activePipelineGraph();
     const run = this.activeRun();
     const historical = this.isHistoricalRun();
+    const layout = this.layout;
 
     return html`
       <div class="app">
@@ -723,6 +841,7 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
                     const match = this.runs.find((r) => r.pipeline_id === this.selectedPipeline);
                     this.activeRunId = match?.run_id ?? null;
                     this.selectedNodeId = null;
+                    void this.recomputeLayout(true);
                   }}
                 >
                   ${Object.keys(this.project.pipelines).map(
@@ -760,6 +879,31 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
 
           <span class="spacer"></span>
 
+          ${(() => {
+            const hiddenCount = pipe
+              ? Object.values(pipe.nodes).filter((n) => n.hidden).length
+              : 0;
+            if (hiddenCount === 0) return nothing;
+            return html`
+              <button
+                class="eye-toggle ${this.showHidden ? 'active' : ''}"
+                title="${this.showHidden ? 'Hide hidden nodes' : 'Show hidden nodes'}"
+                @click=${() => {
+                  this.showHidden = !this.showHidden;
+                  if (!this.showHidden && this.selectedNodeId && pipe?.nodes[this.selectedNodeId]?.hidden) {
+                    this.selectedNodeId = null;
+                  }
+                  void this.recomputeLayout(true);
+                }}
+              >
+                ${this.showHidden
+                  ? html`<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`
+                  : html`<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>`}
+                <span>${this.showHidden ? `Showing ${hiddenCount}` : `${hiddenCount} hidden`}</span>
+              </button>
+            `;
+          })()}
+
           <span class="pill ${this.sseConnected ? 'live' : ''}">
             <span class="dot"></span>
             ${this.sseConnected ? 'LIVE SSE' : 'RECONNECTING'}
@@ -772,22 +916,39 @@ artflow generate ${openPrep.pipeline_id}:${openPrep.target} --allow-paid-generat
             @mousedown=${this.onCanvasMouseDown}
             @mousemove=${this.onCanvasMouseMove}
             @mouseup=${this.onCanvasMouseUp}
-            @mouseleave=${this.onCanvasMouseUp}
+            @mouseleave=${() => (this.dragging = false)}
             @wheel=${this.onCanvasWheel}
           >
-            ${pipe
+            ${pipe && layout
               ? html`
                   <div
                     class="canvas-stage"
                     style="transform: translate(${this.panX}px, ${this.panY}px) scale(${this.zoom});"
                   >
-                    ${this.renderWires(pipe)}
-                    ${pipe.topo_order.map((id) =>
-                      this.renderNodeCard(pipe.nodes[id], run?.nodes[id])
+                    ${layout.groups.map(
+                      (g) => html`
+                        <div
+                          class="group-frame"
+                          style="left:${g.x}px; top:${g.y}px; width:${g.w}px; height:${g.h}px; border-color:${hexToRgba(g.color, 0.45)}; background:${hexToRgba(g.color, 0.06)};"
+                        >
+                          <div
+                            class="group-label"
+                            style="background:${hexToRgba(g.color, 0.14)}; color:${g.color};"
+                          >
+                            ${g.title}
+                          </div>
+                        </div>
+                      `
+                    )}
+                    ${this.renderWires(layout, run)}
+                    ${layout.visibleNodeIds.map((id) =>
+                      this.renderNodeCard(pipe.nodes[id], layout.nodes[id], run)
                     )}
                   </div>
                 `
-              : html`<div style="padding:32px; color:var(--muted);">Loading pipeline...</div>`}
+              : this.layoutError
+                ? html`<div style="padding:32px; color:#fca5a5;">Layout error: ${this.layoutError}</div>`
+                : html`<div style="padding:32px; color:var(--muted);">Loading pipeline...</div>`}
 
             <div class="canvas-hud">
               <button @click=${this.fitGraph}>Fit</button>

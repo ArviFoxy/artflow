@@ -29,6 +29,12 @@ export interface ResolvedEdge {
   value_type: unknown;
 }
 
+export interface GroupSpec {
+  title: string;
+  color?: string;
+  order: number;
+}
+
 export interface ResolvedNode {
   id: string;
   title: string;
@@ -40,13 +46,14 @@ export interface ResolvedNode {
   bindings: Record<string, SocketRef[]>;
   params: Record<string, unknown>;
   display_file?: string;
-  layout_col: number;
-  layout_row: number;
+  group?: string;
+  hidden?: boolean;
 }
 
 export interface ResolvedPipeline {
   id: string;
   path: string;
+  groups?: Record<string, GroupSpec>;
   nodes: Record<string, ResolvedNode>;
   edges: ResolvedEdge[];
   topo_order: string[];

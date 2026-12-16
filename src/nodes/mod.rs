@@ -10,6 +10,7 @@ pub fn register_builtin_nodes(registry: &mut NodeRegistry) {
   registry.register_local(loaders::TextConcatNode);
   registry.register_local(image_ops::ImageResizeNode);
   registry.register_local(image_ops::ImageGridNode);
+  registry.register_local(image_ops::ImageScaleSheetNode);
   registry.register_local(image_ops::ImageDiffNode);
   register_provider_descriptors(registry);
 }

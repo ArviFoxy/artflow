@@ -241,6 +241,16 @@ pub enum InputBinding {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct GroupSpec {
+  pub title: String,
+  #[serde(default)]
+  pub color: Option<String>,
+  #[serde(default)]
+  pub order: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeSpec {
   pub uses: String,
   #[serde(default, rename = "in")]
@@ -249,6 +259,10 @@ pub struct NodeSpec {
   pub with: BTreeMap<String, serde_json::Value>,
   #[serde(default)]
   pub title: Option<String>,
+  #[serde(default)]
+  pub group: Option<String>,
+  #[serde(default)]
+  pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +270,8 @@ pub struct NodeSpec {
 pub struct PipelineFile {
   pub format: u32,
   pub id: String,
+  #[serde(default)]
+  pub groups: BTreeMap<String, GroupSpec>,
   pub nodes: BTreeMap<String, NodeSpec>,
   pub targets: BTreeMap<String, String>,
 }
@@ -293,15 +309,20 @@ pub struct ResolvedNode {
   /// Repo-relative display path for loader nodes.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub display_file: Option<String>,
-  /// Deterministic DAG layout coordinates for the read-only node canvas.
-  pub layout_col: usize,
-  pub layout_row: usize,
+  /// Optional declarative visual group ID (display-only; never hashed into work keys).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub group: Option<String>,
+  /// Optional display flag to hide boilerplate nodes by default in the viewer (edges compose as dotted wires).
+  #[serde(default)]
+  pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedPipeline {
   pub id: String,
   pub path: PathBuf,
+  #[serde(default)]
+  pub groups: BTreeMap<String, GroupSpec>,
   pub nodes: BTreeMap<String, ResolvedNode>,
   pub edges: Vec<ResolvedEdge>,
   pub topo_order: Vec<String>,
@@ -609,8 +630,8 @@ pub fn load_and_validate_pipeline(
         params: spec.with.clone(),
         resolved_file,
         display_file,
-        layout_col: 0,
-        layout_row: 0,
+        group: spec.group.clone(),
+        hidden: spec.hidden,
       },
     );
   }
@@ -799,26 +820,6 @@ pub fn load_and_validate_pipeline(
     });
   }
 
-  // Deterministic DAG layout columns (longest path from root) and rows.
-  let mut col_map: BTreeMap<String, usize> = BTreeMap::new();
-  for id in &topo_order {
-    let col = deps[id]
-      .iter()
-      .map(|parent| col_map[parent] + 1)
-      .max()
-      .unwrap_or(0);
-    col_map.insert(id.clone(), col);
-  }
-  let mut col_counts: BTreeMap<usize, usize> = BTreeMap::new();
-  for id in &topo_order {
-    let col = col_map[id];
-    let row = *col_counts.get(&col).unwrap_or(&0);
-    col_counts.insert(col, row + 1);
-    let node = nodes.get_mut(id).unwrap();
-    node.layout_col = col;
-    node.layout_row = row;
-  }
-
   // Validate targets.
   let mut targets = BTreeMap::new();
   for (target_name, raw_ref) in &file.targets {
@@ -830,6 +831,7 @@ pub fn load_and_validate_pipeline(
   Ok(ResolvedPipeline {
     id: file.id,
     path: canon_path,
+    groups: file.groups,
     nodes,
     edges,
     topo_order,

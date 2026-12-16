@@ -380,6 +380,164 @@ impl LocalNode for ImageGridNode {
   }
 }
 
+/// Renders one row per input image across a list of declared display widths in a single node.
+pub struct ImageScaleSheetNode;
+
+impl LocalNode for ImageScaleSheetNode {
+  fn descriptor(&self) -> NodeDescriptor {
+    NodeDescriptor {
+      type_id: "image.scale_sheet@1".into(),
+      title: "Scale Sheet".into(),
+      category: "Image".into(),
+      execution_class: ExecutionClass::Local,
+      inputs: vec![SocketSpec::required(
+        "images",
+        ValueType::List(Box::new(ValueType::Image)),
+      )],
+      outputs: vec![SocketSpec::required("rgba", ValueType::Image)],
+    }
+  }
+
+  fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
+    let items = ctx.input("images")?.as_list()?;
+    let widths: Vec<u32> = ctx
+      .param("widths")
+      .and_then(serde_json::Value::as_array)
+      .map(|arr| {
+        arr
+          .iter()
+          .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+          .collect()
+      })
+      .unwrap_or_else(|| vec![96, 40, 18]);
+    if widths.is_empty() {
+      return Err(ArtflowError::Other(
+        "image.scale_sheet@1 requires at least one width".into(),
+      ));
+    }
+    let filter_name = ctx
+      .param("filter")
+      .and_then(serde_json::Value::as_str)
+      .unwrap_or("lanczos3");
+    let filter = match filter_name {
+      "lanczos3" => FilterType::Lanczos3,
+      "nearest" => FilterType::Nearest,
+      "triangle" => FilterType::Triangle,
+      "catmull_rom" => FilterType::CatmullRom,
+      other => {
+        return Err(ArtflowError::Other(format!(
+          "Unknown resize filter `{other}`"
+        )));
+      }
+    };
+    let row_labels: Vec<String> = ctx
+      .param("row_labels")
+      .and_then(serde_json::Value::as_array)
+      .map(|arr| {
+        arr
+          .iter()
+          .filter_map(serde_json::Value::as_str)
+          .map(str::to_string)
+          .collect()
+      })
+      .unwrap_or_default();
+
+    let bg_hex = ctx
+      .param("background")
+      .and_then(serde_json::Value::as_str)
+      .unwrap_or("#325467");
+    let bg = parse_hex_rgb(bg_hex)?;
+    let max_w = widths.iter().copied().max().unwrap_or(96);
+    let cell_w = ctx.param_u32("cell_width", (max_w + 54).max(140))?;
+    let cell_h = ctx.param_u32("cell_height", (max_w + 20).max(116))?;
+    let label_col_w = if row_labels.is_empty() { 20 } else { 148 };
+    let header_h = 54u32;
+    let rows = items.len();
+    let cols = widths.len();
+    let sheet_w = label_col_w + cols as u32 * cell_w + 20;
+    let sheet_h = header_h + rows as u32 * cell_h + 10;
+
+    let mut rgba = vec![0u8; (sheet_w * sheet_h * 4) as usize];
+    for px in rgba.chunks_exact_mut(4) {
+      px[0] = bg[0];
+      px[1] = bg[1];
+      px[2] = bg[2];
+      px[3] = 255;
+    }
+
+    let header_title = ctx
+      .param("header_title")
+      .and_then(serde_json::Value::as_str)
+      .unwrap_or("MOLECULE");
+    draw_text(
+      &mut rgba,
+      sheet_w,
+      sheet_h,
+      20,
+      20,
+      header_title,
+      [0xF5, 0xFA, 0xFC],
+      2,
+    );
+    for (c, &w) in widths.iter().enumerate() {
+      let label = format!("{w} PX");
+      let cx = label_col_w + c as u32 * cell_w + cell_w / 2;
+      let text_w = (label.len() as u32 * 12) as i32;
+      draw_text(
+        &mut rgba,
+        sheet_w,
+        sheet_h,
+        cx as i32 - text_w / 2,
+        20,
+        &label,
+        [0xB5, 0xE8, 0xD5],
+        2,
+      );
+    }
+
+    for (r, item) in items.iter().enumerate() {
+      let src_img = item.as_image()?;
+      let y0 = header_h + r as u32 * cell_h;
+      draw_hline(&mut rgba, sheet_w, sheet_h, 20, sheet_w - 20, y0, [0x54, 0x71, 0x83]);
+      if let Some(label) = row_labels.get(r) {
+        draw_text(
+          &mut rgba,
+          sheet_w,
+          sheet_h,
+          20,
+          (y0 + cell_h / 2) as i32 - 7,
+          label,
+          [0xD9, 0xF7, 0xF3],
+          2,
+        );
+      }
+      for (c, &w) in widths.iter().enumerate() {
+        let tile = resize_rgba_premultiplied(src_img, w, w, filter)?;
+        let cx = (label_col_w + c as u32 * cell_w + cell_w / 2) as i32;
+        let cy = (y0 + cell_h / 2) as i32;
+        blit_over(
+          &mut rgba,
+          sheet_w,
+          sheet_h,
+          &tile,
+          cx - (tile.width as i32) / 2,
+          cy - (tile.height as i32) / 2,
+        );
+      }
+    }
+
+    let sheet = ImageData::new(sheet_w, sheet_h, ColorSpace::Srgb, AlphaMode::Opaque, rgba)?;
+    Ok(
+      NodeOutput::single("rgba", Value::Image(sheet))
+        .with_metric("width", json!(sheet_w))
+        .with_metric("height", json!(sheet_h))
+        .with_metric("widths", json!(widths))
+        .with_metric("rows", json!(rows))
+        .with_metric("cols", json!(cols)),
+    )
+  }
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageDiffResult {
   pub sheet: ImageData,
