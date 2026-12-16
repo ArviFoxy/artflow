@@ -267,6 +267,9 @@ pub struct NodeSpec {
   pub group: Option<String>,
   #[serde(default)]
   pub hidden: bool,
+  /// A terminal local study may replay matching archived attempts but cannot feed any other node or export.
+  #[serde(default)]
+  pub preview_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,6 +322,9 @@ pub struct ResolvedNode {
   /// Optional display flag to hide boilerplate nodes by default in the viewer (edges compose as dotted wires).
   #[serde(default)]
   pub hidden: bool,
+  /// A terminal local study may replay matching archived attempts but cannot feed any other node or export.
+  #[serde(default)]
+  pub preview_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -544,6 +550,15 @@ pub fn load_project(manifest_path: &Path, registry: &NodeRegistry) -> Result<Loa
         ),
       });
     }
+    for (target, socket) in &resolved.targets {
+      if resolved.nodes[&socket.node].preview_only
+        && manifest.exports.values().any(|e| e.target == format!("{name}:{target}"))
+      {
+        return Err(ArtflowError::Verification(format!(
+          "Preview-only target {name}:{target} cannot be exported"
+        )));
+      }
+    }
     pipelines.insert(name.clone(), resolved);
   }
 
@@ -636,6 +651,7 @@ pub fn load_and_validate_pipeline(
         display_file,
         group: spec.group.clone(),
         hidden: spec.hidden,
+        preview_only: spec.preview_only,
       },
     );
   }
@@ -789,6 +805,17 @@ pub fn load_and_validate_pipeline(
     let node = nodes.get_mut(node_id).unwrap();
     node.inputs = inputs;
     node.bindings = resolved_bindings;
+  }
+
+  for node in nodes.values().filter(|n| n.preview_only) {
+    if node.execution_class != ExecutionClass::Local || !rev_deps[&node.id].is_empty() {
+      return Err(ArtflowError::Validation {
+        path: canon_path.clone(),
+        node: node.id.clone(),
+        socket: "preview_only".into(),
+        message: "Only terminal local nodes can be preview-only".into(),
+      });
+    }
   }
 
   // Kahn's topological sort with deterministic lexicographical tie-breaking.

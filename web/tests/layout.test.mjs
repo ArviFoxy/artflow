@@ -167,3 +167,16 @@ test('Complete fan-out collapses, separate sockets and internal edges stay indep
   assert.equal(fanout.edge.from_node,'outside');
   assert.ok(edges.every(w=>!w.fromGroup));
 });
+
+test('A new sample for the same provider request makes the existing study stale',()=>{
+  const graph={topo_order:['paint','study'],nodes:{
+    paint:{execution_class:'provider',bindings:{}},
+    study:{execution_class:'local',bindings:{images:[{node:'paint',socket:'rgba'}]}},
+  }};
+  const paint=png=>({work_key:'request',status:'succeeded',preview_png_sha256:png});
+  const study={graph,nodes:{paint:paint('first'),study:{work_key:'study',status:'succeeded',preview_png_sha256:'sheet'}}};
+  const view=liveOutputs(graph,[{graph,nodes:{paint:paint('second')}},study],{});
+  assert.deepEqual([...view.stale],['study']);
+  assert.equal(view.previews.study.preview_png_sha256,'sheet');
+  assert.equal(view.nodes.paint.preview_png_sha256,'second');
+});

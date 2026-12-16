@@ -19,8 +19,14 @@ export function liveOutputs(pipe:ResolvedPipeline, runs:RunRecord[], sourceKeys:
         JSON.stringify(prior.params)===JSON.stringify(node.params) &&
         JSON.stringify(prior.bindings)===JSON.stringify(node.bindings) &&
         (node.execution_class!=='loader' || sourceKeys[id]===run.nodes[id].work_key) &&
-        Object.values(node.bindings).flat().every(b=>nodes[b.node] &&
-          nodes[b.node].work_key===run.nodes[b.node]?.work_key);
+        Object.values(node.bindings).flat().every(b=>{
+          const current = nodes[b.node];
+          const used = run.nodes[b.node];
+          if (!current || !used || current.work_key !== used.work_key) return false;
+          // The same paid request can produce different PNGs on successive runs.
+          return pipe.nodes[b.node].execution_class !== 'provider' ||
+            current.preview_png_sha256 === used.preview_png_sha256;
+        });
     };
     if(matches(latest))nodes[id]=latest.nodes[id];
     else stale.add(id);

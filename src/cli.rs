@@ -47,7 +47,7 @@ enum Command {
     #[arg(long)]
     json: bool,
   },
-  /// Build a target offline (local nodes + pinned replays only; never spends money).
+  /// Build offline using local nodes, pins and exact archived inputs for preview-only studies.
   Build {
     target: Option<String>,
     #[arg(long)]

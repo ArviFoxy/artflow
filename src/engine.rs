@@ -237,7 +237,8 @@ pub fn plan_target(
     .pipelines
     .get(pipeline_id)
     .ok_or_else(|| ArtflowError::Other(format!("Pipeline `{pipeline_id}` not found")))?;
-  let (_, ordered) = pipeline.ancestors_for_target(target_name)?;
+  let (target, ordered) = pipeline.ancestors_for_target(target_name)?;
+  let preview = pipeline.nodes[&target.node].preview_only;
   let provenance = collect_git_provenance(&project.repo_root);
   let prev_run = store.latest_run(pipeline_id, Some(target_name))?;
   let lock = load_lockfile(pipeline)?;
@@ -360,7 +361,9 @@ pub fn plan_target(
       }
       ExecutionClass::Provider => {
         let pinned = lock.pins.values().any(|p| p.node == *node_id);
-        let action = if pinned {
+        let action = if preview {
+          "check_archived_preview"
+        } else if pinned {
           "pinned_replay_or_check"
         } else {
           "blocked_paid_required"
@@ -372,7 +375,9 @@ pub fn plan_target(
           execution_class: node.execution_class,
           action: action.into(),
           work_key: None,
-          reasons: vec![if pinned {
+          reasons: vec![if preview {
+            "Check for an exact archived generation or matching pin".into()
+          } else if pinned {
             "pinned in artflow.lock (replayed offline if upstream matches)".into()
           } else {
             "unpinned paid node (use `artflow prepare` to inspect request)".into()
@@ -406,8 +411,7 @@ impl Default for BuildOptions {
 }
 
 /// Runs local nodes for `<pipeline>:<target>` offline (never sends any paid network request).
-/// Provider nodes replay from `artflow.lock` when their exact upstream request digest matches,
-/// or enter a useful `Blocked` state pointing to `artflow prepare`.
+/// Regular builds require exact pins. Terminal studies can also use an exact archived result.
 pub fn build_target(
   project: &LoadedProject,
   registry: &NodeRegistry,
@@ -417,6 +421,30 @@ pub fn build_target(
 ) -> Result<(RunRecord, BTreeMap<(String, String), Value>)> {
   let (run, values, _) = execute_graph(project, registry, store, selector, opts, None, None)?;
   Ok((run, values))
+}
+
+enum Replay<'a> {
+  Archived { attempt: &'a str, sha: &'a str },
+  Pinned(&'a PinnedEntry),
+}
+
+// Multiple attempts may share an exact request but contain different image bytes.
+fn latest_preview<'a>(
+  archive: &'a [AttemptRecord],
+  project: &str,
+  worktree: &str,
+  node: &str,
+  digest: &str,
+) -> Option<Replay<'a>> {
+  archive
+    .iter()
+    .filter(|a| {
+      a.project_id == project && a.provenance.worktree == worktree && a.node_id == node
+        && a.request_digest == digest && a.outcome == AttemptOutcome::Succeeded
+    })
+    .filter_map(|a| Some((a, a.output_png_sha256.as_deref()?)))
+    .max_by_key(|(a, _)| (a.dispatched_at, &a.attempt_id))
+    .map(|(a, sha)| Replay::Archived { attempt: &a.attempt_id, sha })
 }
 
 fn execute_graph(
@@ -458,6 +486,13 @@ fn execute_graph(
   let provenance = collect_git_provenance(&project.repo_root);
   let prev_run = store.latest_run(pipeline_id, Some(target_name))?;
   let lock = load_lockfile(pipeline)?;
+
+  let preview = pipeline.nodes[&target_ref.node].preview_only;
+  let archive = if preview {
+    store.list_attempts(Some(pipeline_id))?
+  } else {
+    Vec::new()
+  };
 
   let run_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..12]);
   let started_at = Utc::now();
@@ -515,7 +550,11 @@ fn execute_graph(
         outputs: BTreeMap::new(),
         preview_png_sha256: None,
         metrics: BTreeMap::new(),
-        diagnostics: vec![],
+        diagnostics: blocked_by.iter()
+          .flat_map(|id| &node_records[id].diagnostics)
+          .filter(|d| d.code == "PREVIEW_UNAVAILABLE")
+          .cloned()
+          .collect(),
         error: None,
       };
       let _ = store.append_event(
@@ -799,11 +838,17 @@ fn execute_graph(
       }
       ExecutionClass::Provider => {
         let frozen = freeze_provider_from_live(node, &live_values)?;
-        // Check if a lockfile pin matches this exact node AND exact upstream request digest.
-        let matching_pin = lock
-          .pins
-          .values()
-          .find(|p| p.node == *node_id && p.request_digest == frozen.request_digest);
+        let replay = latest_preview(
+          &archive,
+          &project.manifest.project_id,
+          &provenance.worktree,
+          node_id,
+          &frozen.request_digest,
+        ).or_else(|| {
+          lock.pins.values()
+            .find(|p| p.node == *node_id && p.request_digest == frozen.request_digest)
+            .map(Replay::Pinned)
+        });
 
         if let Some((options, adapter)) = dispatch.filter(|_| selected == Some(node_id.as_str())) {
           if frozen.request_digest != options.expected_request_digest {
@@ -903,8 +948,23 @@ fn execute_graph(
             Some(node_id),
             json!({"status":"prepared"}),
           );
-        } else if let Some(pin) = matching_pin {
-          let png_bytes = read_verified_original(pipeline, pin)?;
+        } else if let Some(replay) = replay {
+          let mut metrics = BTreeMap::new();
+          let (png_bytes, status, reason) = match replay {
+            Replay::Archived { attempt, sha } => {
+              metrics.insert("preview_attempt".into(), json!(attempt));
+              (store.get_blob(sha)?, NodeStatus::Cached, format!("preview from archived attempt {attempt}"))
+            }
+            Replay::Pinned(pin) => {
+              metrics.insert("pinned_attempt".into(), json!(pin.attempt_id));
+              metrics.insert("original_file".into(), json!(pin.original_file));
+              (
+                read_verified_original(pipeline, pin)?,
+                NodeStatus::PinnedReplay,
+                format!("replayed pin {}", pin.attempt_id),
+              )
+            }
+          };
           let img = ImageData::decode_png(&png_bytes)?;
           let blob_sha = store.put_blob(&png_bytes)?;
           let meta = StoredValueMeta::Image {
@@ -918,16 +978,13 @@ fn execute_graph(
           live_metas.insert((node_id.clone(), "rgba".into()), meta.clone());
           let mut outputs = BTreeMap::new();
           outputs.insert("rgba".into(), meta);
-          let mut metrics = BTreeMap::new();
-          metrics.insert("pinned_attempt".into(), json!(pin.attempt_id));
-          metrics.insert("original_file".into(), json!(pin.original_file));
           let rec = NodeRunRecord {
             node_id: node_id.clone(),
             uses: node.uses.clone(),
-            status: NodeStatus::PinnedReplay,
+            status,
             work_key: frozen.request_digest.clone(),
             request_digest: Some(frozen.request_digest),
-            change_reasons: vec![format!("replayed pin {}", pin.attempt_id)],
+            change_reasons: vec![reason],
             elapsed_ms: t0.elapsed().as_millis() as u64,
             outputs,
             preview_png_sha256: Some(blob_sha.clone()),
@@ -948,7 +1005,9 @@ fn execute_graph(
           failed_or_blocked = true;
           overall_status = "blocked".into();
           let existing = store.attempts_matching_request(&frozen.request_digest)?;
-          let hint = if existing.is_empty() {
+          let hint = if preview {
+            format!("{} has no saved image matching its current inputs.", node.title)
+          } else if existing.is_empty() {
             format!(
               "No pinned result for request `{}`. Run `artflow prepare {}:{}` to review inputs.",
               &frozen.request_digest[..12],
@@ -974,14 +1033,14 @@ fn execute_graph(
             status: NodeStatus::Blocked,
             work_key: frozen.request_digest.clone(),
             request_digest: Some(frozen.request_digest),
-            change_reasons: vec!["awaiting pinned paid output".into()],
+            change_reasons: vec![if preview { "awaiting a matching image" } else { "awaiting pinned paid output" }.into()],
             elapsed_ms: t0.elapsed().as_millis() as u64,
             outputs: BTreeMap::new(),
             preview_png_sha256: None,
             metrics,
             diagnostics: vec![crate::graph::Diagnostic {
               severity: "warning".into(),
-              code: "PAID_UNPINNED".into(),
+              code: if preview { "PREVIEW_UNAVAILABLE" } else { "PAID_UNPINNED" }.into(),
               message: hint,
             }],
             error: None,

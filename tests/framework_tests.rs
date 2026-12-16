@@ -83,9 +83,14 @@ nodes:
       size: 1K
       aspect_ratio: "1:1"
       seed: 42
+  study:
+    uses: image.scale_sheet@1
+    preview_only: true
+    in: { images: [paint.rgba] }
 targets:
   preview: thumb.rgba
   candidate: paint.rgba
+  study: study.rgba
 "#,
   )
   .unwrap();
@@ -429,6 +434,15 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
   .unwrap();
   assert_eq!(att5.outcome, AttemptOutcome::Unknown);
 
+  // A preview can use the latest successful sample, even after a failed retry.
+  let build = |selector| build_target(&project, &reg, &store, selector, &BuildOptions::default()).unwrap().0;
+  let study = build("emblem:study");
+  assert_eq!(study.status, "succeeded");
+  assert_eq!(study.nodes["paint"].preview_png_sha256, att2.output_png_sha256);
+  assert_eq!(study.nodes["paint"].metrics["preview_attempt"], att2.attempt_id);
+  assert_eq!(build("emblem:candidate").status, "blocked");
+  assert_eq!(fake.call_count(), 5);
+
   // Pin attempt 1 -> offline build now replays pinned original with zero network calls!
   let lock_path = pin_attempt(&project, &reg, &store, "emblem:candidate", &att1.attempt_id, false).unwrap();
   assert!(lock_path.is_file());
@@ -457,6 +471,25 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
   .unwrap();
   assert_eq!(stale_run.status, "blocked");
   assert_eq!(stale_run.nodes["paint"].status, NodeStatus::Blocked);
+  let missing = build("emblem:study");
+  assert_eq!(missing.status, "blocked");
+  assert_eq!(missing.nodes["study"].diagnostics[0].code, "PREVIEW_UNAVAILABLE");
+  assert_eq!(fake.call_count(), 5);
+}
+
+#[test]
+fn preview_only_studies_cannot_feed_other_nodes_or_exports() {
+  let tmp = TempDir::new().unwrap();
+  let manifest = write_fixture_project(tmp.path());
+  let reg = artflow::default_registry();
+  let original = fs::read_to_string(&manifest).unwrap();
+  fs::write(&manifest, original.replace("target: emblem:preview", "target: emblem:study")).unwrap();
+  assert!(load_project(&manifest, &reg).unwrap_err().to_string().contains("cannot be exported"));
+  fs::write(&manifest, original).unwrap();
+  let path = tmp.path().join("emblem/pipeline.yml");
+  let recipe = fs::read_to_string(&path).unwrap().replace("image: source.rgba", "image: study.rgba");
+  fs::write(path, recipe).unwrap();
+  assert!(load_project(&manifest, &reg).unwrap_err().to_string().contains("terminal local"));
 }
 
 #[test]
