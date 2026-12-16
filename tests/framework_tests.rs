@@ -549,6 +549,14 @@ fn read_only_viewer_serves_runs_blobs_and_rejects_writes_and_foreign_origins() {
       "image/png"
     );
 
+    // GET /api/v1/pipelines/emblem/nodes/ref1/source-png serves static reference PNG even if ref1 wasn't in the run.
+    let ref_resp = agent
+      .get(&format!("{base}/api/v1/pipelines/emblem/nodes/ref1/source-png"))
+      .call()
+      .unwrap();
+    assert_eq!(ref_resp.status().as_u16(), 200);
+    assert_eq!(ref_resp.headers().get("content-type").unwrap(), "image/png");
+
     // POST is strictly rejected (405 Method Not Allowed).
     let post_resp = agent
       .post(&format!("{base}/api/v1/project"))

@@ -187,6 +187,37 @@ async fn api_diff(
   }
 }
 
+async fn api_source_png(
+  State(state): State<Arc<ViewerState>>,
+  AxumPath((pipeline_id, node_id)): AxumPath<(String, String)>,
+) -> Response {
+  let proj = match state.reload_project() {
+    Ok(p) => p,
+    Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  };
+  let Some(pipe) = proj.pipelines.get(&pipeline_id) else {
+    return (StatusCode::NOT_FOUND, "Pipeline not found").into_response();
+  };
+  let Some(node) = pipe.nodes.get(&node_id) else {
+    return (StatusCode::NOT_FOUND, "Node not found").into_response();
+  };
+  if node.uses != "core.load_png@1" {
+    return (StatusCode::BAD_REQUEST, "Node is not a PNG loader").into_response();
+  }
+  let Some(path) = &node.resolved_file else {
+    return (StatusCode::NOT_FOUND, "Loader file missing").into_response();
+  };
+  match std::fs::read(path) {
+    Ok(bytes) => {
+      let mut headers = HeaderMap::new();
+      headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+      headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+      (headers, bytes).into_response()
+    }
+    Err(_) => (StatusCode::NOT_FOUND, "Source PNG not readable").into_response(),
+  }
+}
+
 async fn api_blob_png(
   State(state): State<Arc<ViewerState>>,
   AxumPath(digest): AxumPath<String>,
@@ -351,6 +382,10 @@ pub fn build_router(
     .route("/api/v1/attempts", get(api_attempts))
     .route("/api/v1/preps", get(api_preps))
     .route("/api/v1/diff", get(api_diff))
+    .route(
+      "/api/v1/pipelines/{pipeline_id}/nodes/{node_id}/source-png",
+      get(api_source_png),
+    )
     .route("/api/v1/blobs/{digest}/png", get(api_blob_png))
     .route("/api/v1/blobs/{digest}/text", get(api_blob_text))
     .route("/api/v1/events", get(api_events_sse))

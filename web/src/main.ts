@@ -314,6 +314,23 @@ export class ArtflowApp extends LitElement {
     `;
   }
 
+  private nodePreviewUrl(node: ResolvedNode, rec: NodeRunRecord | undefined): string | null {
+    if (rec?.preview_png_sha256) {
+      return `/api/v1/blobs/${rec.preview_png_sha256}/png`;
+    }
+    if (node.uses === 'core.load_png@1' && this.selectedPipeline) {
+      return `/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(node.id)}/source-png`;
+    }
+    // Fall back to the latest run that actually executed this node (e.g. sprites/normals/prep nodes).
+    for (const r of this.runs) {
+      if (r.pipeline_id === this.selectedPipeline) {
+        const hit = r.nodes[node.id]?.preview_png_sha256;
+        if (hit) return `/api/v1/blobs/${hit}/png`;
+      }
+    }
+    return null;
+  }
+
   private renderNodeCard(node: ResolvedNode, rec: NodeRunRecord | undefined) {
     const pos = nodePos(node);
     const isRunning = this.runningNodes.has(node.id);
@@ -330,6 +347,7 @@ export class ArtflowApp extends LitElement {
     const changes = (rec?.change_reasons ?? []).filter((r) => r !== 'unchanged' && r !== 'new');
     const catClass = `cat-${node.category.toLowerCase()}`;
 
+    const previewUrl = this.nodePreviewUrl(node, rec);
     return html`
       <div
         class="node-card status-${status} ${selected ? 'selected' : ''}"
@@ -370,12 +388,12 @@ export class ArtflowApp extends LitElement {
           </div>
         </div>
 
-        ${rec?.preview_png_sha256
+        ${previewUrl
           ? html`
               <div class="node-thumb-wrap">
                 <img
                   class="node-thumb"
-                  src="/api/v1/blobs/${rec.preview_png_sha256}/png"
+                  src="${previewUrl}"
                   alt="${node.title}"
                   loading="lazy"
                 />
@@ -455,13 +473,14 @@ export class ArtflowApp extends LitElement {
         ? 'max-width:100%; max-height:290px; object-fit:contain;'
         : `width:auto; height:auto; transform:scale(${parseInt(this.previewScale, 10)}); image-rendering:pixelated; transform-origin:center;`;
 
+    const previewUrl = this.nodePreviewUrl(node, rec);
     return html`
       <div class="section">
         <h3>${node.title} (${node.id})</h3>
         <div class="mono" style="color:var(--muted); margin-bottom:6px;">
           ${node.uses}${node.display_file ? ` · ${node.display_file}` : ''}
         </div>
-        ${rec?.preview_png_sha256
+        ${previewUrl
           ? html`
               <div class="preview-controls">
                 ${(['fit', '1x', '2x', '4x', '8x'] as const).map(
@@ -487,7 +506,7 @@ export class ArtflowApp extends LitElement {
               </div>
               <div class="preview-box bg-${this.previewBg}">
                 <img
-                  src="/api/v1/blobs/${rec.preview_png_sha256}/png"
+                  src="${previewUrl}"
                   style="${imgStyle}"
                   alt="${node.title}"
                 />
