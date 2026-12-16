@@ -9,6 +9,7 @@ pub mod provider;
 pub mod store;
 pub mod value;
 pub mod viewer;
+mod watch;
 
 pub use cli::run_cli;
 pub use error::{ArtflowError, Result};

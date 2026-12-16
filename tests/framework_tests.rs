@@ -772,3 +772,50 @@ fn viewer_forces_only_requested_work_and_binds_confirmation_to_frozen_inputs() {
   assert!(run("paint", Single, confirm).is_err());
   assert_eq!(fake.call_count(), 1);
 }
+
+#[test]
+fn viewer_notifies_on_external_saves_and_tracks_new_sources() {
+  use std::io::{BufRead, BufReader, Write};
+  use std::net::TcpStream;
+  use std::sync::Arc;
+  use std::time::Duration;
+  let tmp = TempDir::new().unwrap();
+  let manifest = write_fixture_project(tmp.path());
+  let dir = tmp.path().join("emblem");
+  let store = Store::open_at(tmp.path().join("store")).unwrap();
+  let app = artflow::viewer::build_router(manifest, Arc::new(artflow::default_registry()), store.clone(), tmp.path().into());
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  listener.set_nonblocking(true).unwrap();
+  let rt = tokio::runtime::Runtime::new().unwrap();
+  rt.spawn(async move {
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    axum::serve(listener, app).await.unwrap();
+  });
+  let mut stream = TcpStream::connect(addr).unwrap();
+  stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+  write!(stream, "GET /api/v1/events HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+  let mut lines = BufReader::new(stream).lines();
+  let mut wait = |name: &str| {
+    let expected = format!("event: {name}");
+    assert!(lines.by_ref().any(|line| line.unwrap() == expected), "missing {name}");
+  };
+  wait("hello");
+  fs::write(dir.join("guide.txt"), "new").unwrap();
+  wait("project-changed");
+  fs::create_dir(dir.join("other")).unwrap();
+  let new_source = dir.join("other/new.txt");
+  fs::write(&new_source, "replacement").unwrap();
+  let recipe = dir.join("pipeline.yml");
+  let yaml = fs::read_to_string(&recipe).unwrap().replace("guide.txt","other/new.txt");
+  fs::write(&recipe, yaml).unwrap();
+  wait("project-changed");
+  for text in ["first", "second"] {
+    let mut temp = tempfile::NamedTempFile::new_in(new_source.parent().unwrap()).unwrap();
+    write!(temp, "{text}").unwrap();
+    temp.persist(&new_source).unwrap();
+    wait("project-changed");
+  }
+  store.append_event("run_finished", "emblem", None, None, json!({})).unwrap();
+  wait("artflow");
+}

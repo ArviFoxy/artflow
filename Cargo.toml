@@ -11,6 +11,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 futures-core = "0.3"
 hex = "0.4"
+notify = "8"
 image = { version = "0.25", default-features = false, features = ["png"] }
 png = "0.18"
 serde = { version = "1", features = ["derive"] }

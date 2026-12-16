@@ -32,6 +32,7 @@ button.primary:not(:disabled):hover {background:#aaf3d7}
 .brand {font-size:18px;font-weight:650;letter-spacing:-.65px;padding-right:18px}
 .brand::after {content:'';width:1px;height:20px;margin-left:14px;background:var(--border)}
 .spacer {flex:1}
+.sync-warning {min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:#e4bf8f;font-size:13px}
 .topbar button:not(.active),.topbar select,.panel-top button,.canvas-hud button,.preview-controls button:not(.active,.bg-choice) {
   background:transparent;border-color:transparent;color:#b9c3d1
 }

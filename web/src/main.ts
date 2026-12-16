@@ -78,7 +78,6 @@ export class ArtflowApp extends LitElement {
     super.connectedCallback();
     if (this.hasUpdated) this.viewport.connect(this.querySelector('.canvas-wrap')!);
     window.addEventListener('keydown', this.onKeyDownBound);
-    void this.loadAll();
     this.connectSse();
   }
 
@@ -92,29 +91,49 @@ export class ArtflowApp extends LitElement {
   private stale = new Set<string>();
   private previews:Record<string,NodeRunRecord>={};
   private live:Record<string,NodeRunRecord>={};
+  @state() private syncError = '';
+  @state() private diskPending = false;
   private refreshId = 0;
+
+  private diskChanged() {
+    this.diskPending = true;
+    if (!this.dirty && !this.saving) void this.loadAll();
+  }
+
   private async loadAll() {
     const id = ++this.refreshId;
-    const [projRes, runsRes, attRes] = await Promise.all([
-      fetch('/api/v1/project'),
-      fetch('/api/v1/runs'),
-      fetch('/api/v1/attempts'),
-    ]);
-    if (id !== this.refreshId) return;
-    if (projRes.ok) {
-      this.project = (await projRes.json()) as ProjectPayload;
-      const ids = Object.keys(this.project.pipelines);
-      if (!this.selectedPipeline && ids.length > 0) {
-        this.selectedPipeline = ids[0];
+    const read = async (url: string) => {
+      const response = await fetch(url, {cache: 'no-store'});
+      const data = await response.json();
+      if (!response.ok) throw Error(data.error ?? response.statusText);
+      return data;
+    };
+    try {
+      const [project, runs, attempts] = await Promise.all([
+        read('/api/v1/project'), read('/api/v1/runs'), read('/api/v1/attempts'),
+      ]);
+      if (id !== this.refreshId) return;
+      this.runs = runs.runs;
+      this.attempts = attempts.attempts;
+      // An external graph edit could remove the selected node or its editor.
+      // Keep a draft mounted until it is saved, reverted or discarded.
+      if (this.diskPending && (this.dirty || this.saving)) return;
+      if (this.diskPending) this.editorVersion++;
+      this.diskPending = false;
+      this.syncError = '';
+      this.project = project;
+      if (!this.snapshot) {
+        if (!project.pipelines[this.selectedPipeline]) {
+          this.selectedPipeline = Object.keys(project.pipelines)[0] ?? '';
+          this.activeRunId = null;
+        }
+        if (this.selectedNodeId && !project.pipelines[this.selectedPipeline]?.nodes[this.selectedNodeId]) {
+          this.selectedNodeId = null;
+        }
       }
-    }
-    if (runsRes.ok) {
-      const data = (await runsRes.json()) as { runs: RunRecord[] };
-      this.runs = data.runs;
-    }
-    if (attRes.ok) {
-      const data = (await attRes.json()) as { attempts: AttemptRecord[] };
-      this.attempts = data.attempts;
+    } catch (err) {
+      if (id === this.refreshId) this.syncError = String(err);
+      return;
     }
     const path = window.location.pathname;
     const runMatch = path.match(/^\/runs\/([^/]+)/);
@@ -125,9 +144,7 @@ export class ArtflowApp extends LitElement {
       }
     }
     if (!this.activeRunId && this.runs.length > 0) {
-      const pipeRun = this.runs.find((r) => r.pipeline_id === this.selectedPipeline) ?? this.runs[0];
-      this.activeRunId = pipeRun.run_id;
-      this.selectedPipeline = pipeRun.pipeline_id;
+      this.activeRunId = this.runs.find(r => r.pipeline_id === this.selectedPipeline)?.run_id ?? null;
     }
 
     await this.recomputeLayout();
@@ -173,7 +190,11 @@ export class ArtflowApp extends LitElement {
     this.sse = es;
     es.addEventListener('hello', () => {
       this.sseConnected = true;
+      this.runningNodes = new Map();
+      this.diskChanged();
     });
+    es.addEventListener('project-changed', () => this.diskChanged());
+    es.addEventListener('watch-error', () => { this.syncError = 'File watcher stopped'; });
     es.addEventListener('artflow', (ev) => {
       this.sseConnected = true;
       try {
@@ -190,9 +211,6 @@ export class ArtflowApp extends LitElement {
 
   private handleEvent(ev: StoreEvent) {
     if (ev.pipeline_id !== this.selectedPipeline) return;
-    if (ev.kind === 'source_saved' && !this.snapshot && !this.dirty && ev.node_id === this.selectedNodeId) {
-      this.resetDraft();
-    }
     if (ev.kind === 'node_started' && ev.node_id && ev.run_id) {
       this.runningNodes = new Map(this.runningNodes).set(ev.run_id, ev.node_id);
     } else if (ev.kind === 'node_finished' && ev.run_id) {
@@ -200,7 +218,7 @@ export class ArtflowApp extends LitElement {
       next.delete(ev.run_id);
       this.runningNodes = next;
     } else if (
-      ev.kind === 'run_finished' || ev.kind === 'run_failed' || ev.kind === 'source_saved' ||
+      ev.kind === 'run_finished' || ev.kind === 'run_failed' ||
       ev.kind === 'prep_created' ||
       ev.kind === 'attempt_finalized' ||
       ev.kind === 'pin_updated'
@@ -239,6 +257,7 @@ export class ArtflowApp extends LitElement {
 
     this.versionId='';
     window.history.replaceState({}, '', live ? '/' : `/runs/${run.run_id}`);
+    this.snapshot = live ? null : {};
     if (!live) {
       const detail = await fetch(`/api/v1/runs/${encodeURIComponent(run.run_id)}`).then(r=>r.json());
       if (this.activeRunId !== run.run_id || !this.snapshot) return;
@@ -249,7 +268,7 @@ export class ArtflowApp extends LitElement {
 
   private nodePreviewUrl(node: ResolvedNode, rec: NodeRunRecord | undefined): string | null {
     if (!this.snapshot && node.uses === 'core.load_png@1') {
-      return `/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(node.id)}/source-png`;
+      return `/api/v1/pipelines/${encodeURIComponent(this.selectedPipeline)}/nodes/${encodeURIComponent(node.id)}/source-png?v=${this.project?.source_keys[this.selectedPipeline]?.[node.id] ?? ""}`;
     }
     const image=rec?.preview_png_sha256 ?? this.previews[node.id]?.preview_png_sha256;
     if(image)return `/api/v1/blobs/${image}/png`;
@@ -354,7 +373,7 @@ export class ArtflowApp extends LitElement {
     const paid=node.execution_class==='provider';
     const running=Array.from(this.runningNodes.values()).includes(node.id);
     const waiting=sameNode(this.pendingRun,this.selectedPipeline,node.id);
-    const disabled=!!this.pendingRun || running || (paid && (!this.project?.paid_enabled || this.promptFor(node)===undefined));
+    const disabled=!!this.syncError || this.diskPending || !!this.pendingRun || running || (paid && (!this.project?.paid_enabled || this.promptFor(node)===undefined));
     return html`
       ${paid ? html`<p class="billing">${!this.project?.paid_enabled?'Launch with a Gemini key to enable paid runs.':
         this.promptFor(node)===undefined?'Prompt unavailable. Check the connected text node.':'Each run sends one billable request to Google.'}</p>`:nothing}
@@ -369,6 +388,7 @@ export class ArtflowApp extends LitElement {
     this.dirty=false;
     this.saving=false;
     this.editorVersion++;
+    if (this.diskPending) void this.loadAll();
   }
   private canLeave(){
     if (this.saving || (this.dirty && !window.confirm('Discard your unsaved changes?'))) return false;
@@ -415,6 +435,7 @@ export class ArtflowApp extends LitElement {
         if(this.dirty!==e.detail.dirty){
           this.dirty=e.detail.dirty;
           if(this.dirty){this.runMessage='';}
+          else if(this.diskPending) void this.loadAll();
           this.requestUpdate();
         }
         this.saving=e.detail.saving;
@@ -732,6 +753,10 @@ export class ArtflowApp extends LitElement {
             `;
           })()}
 
+          ${this.syncError ? html`<span class="sync-warning" role="alert" title=${this.syncError}>${this.syncError}</span>`
+            : this.diskPending && this.dirty && !this.saving
+              ? html`<span class="sync-warning" role="status">Disk changes pending. Your draft is preserved.</span>`
+              : nothing}
           ${!this.sseConnected ? html`<span>Reconnecting...</span>` : nothing}
           <button @click=${()=>{if(this.canLeave()){this.selectedNodeId=null;this.sidebarTab=this.sidebarTab==='history'?'inspector':'history';}}}><svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7"><path d="M3 11a9 9 0 1 1 2 7M3 4v7h6m3-5v6l4 2"/></svg>History</button>
         </header>

@@ -23,12 +23,13 @@ use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use crate::watch::ProjectWatch;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 struct ViewerState {
+  watch: ProjectWatch,
   manifest_path: PathBuf,
   registry: Arc<NodeRegistry>,
   store: Store,
@@ -543,6 +544,8 @@ async fn api_events_sse(
 ) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
   let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Event, Infallible>>(64);
   let store = state.store.clone();
+  let mut revisions = state.watch.revisions.clone();
+  let mut revision = *revisions.borrow_and_update();
   let mut cursor = q.after.unwrap_or_else(|| {
     store
       .read_events_after(0)
@@ -559,9 +562,23 @@ async fn api_events_sse(
           .data(json!({ "cursor": cursor }).to_string()),
       ))
       .await;
-    let mut interval = tokio::time::interval(Duration::from_millis(250));
     loop {
-      interval.tick().await;
+      tokio::select! {
+        _ = tx.closed() => return,
+        changed = revisions.changed() => {
+          if changed.is_err() {
+            let _ = tx.send(Ok(Event::default().event("watch-error").data("File watcher stopped"))).await;
+            return;
+          }
+        }
+      }
+      let next = *revisions.borrow_and_update();
+      if revision != next {
+        revision = next;
+        if tx.send(Ok(Event::default().event("project-changed").data(next.to_string()))).await.is_err() {
+          return;
+        }
+      }
       if let Ok(events) = store.read_events_after(cursor) {
         for ev in events {
           cursor = ev.seq;
@@ -687,6 +704,7 @@ pub fn build_router_with_secret(
   gemini_api_key: Option<String>,
 ) -> Router {
   let state = Arc::new(ViewerState {
+    watch: ProjectWatch::start(manifest_path.clone(), registry.clone(), store.root()),
     manifest_path,
     registry,
     store,
