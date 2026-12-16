@@ -1,3 +1,4 @@
+import './image-comparison';
 import {repeat} from 'lit/directives/repeat.js';
 import {nodeSize, socketColor} from './graph-node';
 import {GraphViewport} from './viewport';
@@ -462,10 +463,8 @@ export class ArtflowApp extends LitElement {
   private renderVersionDetail(node:ResolvedNode,record:NodeRunRecord,current:string|null){
     if(record.preview_png_sha256){
       const prior='/api/v1/blobs/'+record.preview_png_sha256+'/png';
-      return html`<div class="past-images">
-        <figure><img class="bg-${this.previewBg}" src=${prior} alt="Earlier version" /><figcaption>Earlier</figcaption></figure>
-        ${current?html`<figure><img class="bg-${this.previewBg}" src=${current} alt="Current version" /><figcaption>${this.stale.has(node.id)?"Last rendered":"Current"}</figcaption></figure>`:nothing}
-      </div>`;
+      return html`<image-comparison .heading=${node.title} .beforeUrl=${prior} .afterUrl=${current ?? ''}
+        .background=${this.previewBg} .stale=${this.stale.has(node.id)}></image-comparison>`;
     }
     const previous=this.versionContent;
     const now=this.content(node);
