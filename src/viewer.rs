@@ -185,7 +185,20 @@ async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
       let prov = collect_git_provenance(&proj.repo_root);
       let mut locks = serde_json::Map::new();
       let mut previews = serde_json::Map::new();
+      let mut sources = serde_json::Map::new();
       for (id, pipe) in &proj.pipelines {
+        let keys: BTreeMap<_, _> = pipe
+          .nodes
+          .iter()
+          .filter_map(|(name, node)| {
+            node.resolved_file.as_ref()?;
+            let (_, digest) = execute_loader(node).ok()?;
+            let key =
+              crate::engine::compute_local_work_key(node, &BTreeMap::new(), Some(&digest)).ok()?;
+            Some((name, key))
+          })
+          .collect();
+        sources.insert(id.clone(), json!(keys));
         if let Ok(lock) = load_lockfile(pipe) {
           locks.insert(id.clone(), json!(lock));
         }
@@ -204,6 +217,7 @@ async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
         "pipelines": proj.pipelines,
         "lockfiles": locks,
         "node_previews": previews,
+        "source_keys": sources,
       });
       axum::Json(payload).into_response()
     }

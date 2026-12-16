@@ -152,7 +152,7 @@ fn current_exe_fingerprint() -> &'static str {
   })
 }
 
-fn compute_local_work_key(
+pub(crate) fn compute_local_work_key(
   node: &ResolvedNode,
   input_digests: &BTreeMap<String, Vec<String>>,
   loader_digest: Option<&str>,

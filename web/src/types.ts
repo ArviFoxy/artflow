@@ -159,6 +159,7 @@ export type ContentPreview = {kind:'color'; hex:string} | {kind:'yaml' | 'text';
 
 export interface ProjectPayload {
   paid_enabled: boolean;
+  source_keys: Record<string,Record<string,string>>;
   node_previews: Record<string,Record<string,ContentPreview>>;
   project_id: string;
   default_target: string | null;

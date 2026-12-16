@@ -1,3 +1,4 @@
+import {liveOutputs} from './live';
 import { LitElement, html, nothing, svg } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import './styles.css';
@@ -100,6 +101,8 @@ export class ArtflowApp extends LitElement {
     this.sse?.close();
   }
 
+  private stale = new Set<string>();
+  private live:Record<string,NodeRunRecord>={};
   private refreshId = 0;
   private async loadAll() {
     const id = ++this.refreshId;
@@ -147,6 +150,13 @@ export class ArtflowApp extends LitElement {
       this.layout = null;
       return;
     }
+    if (!this.snapshot && this.project) {
+      const runs=this.runs.filter(r=>r.pipeline_id===this.selectedPipeline && r.provenance.worktree===this.project?.provenance.worktree);
+      const live=liveOutputs(pipe,runs,this.project.source_keys[this.selectedPipeline] ?? {});
+      this.live=live.nodes;
+      this.stale=live.stale;
+      this.activeRunId=runs[0]?.run_id ?? null;
+    } else this.stale=new Set();
     const run = this.activeRun();
     const sizes: Record<string, NodeSize> = {};
     for (const id of pipe.topo_order) {
@@ -216,7 +226,9 @@ export class ArtflowApp extends LitElement {
 
   private activeRun(): RunRecord | null {
     if (!this.activeRunId) return null;
-    return this.runs.find((r) => r.run_id === this.activeRunId) ?? null;
+    const run=this.runs.find((r) => r.run_id === this.activeRunId);
+    if(!run) return null;
+    return this.snapshot ? run : {...run,nodes:this.live};
   }
 
   private isHistoricalRun(): boolean {
@@ -272,13 +284,6 @@ export class ArtflowApp extends LitElement {
     }
     if (rec?.preview_png_sha256) {
       return `/api/v1/blobs/${rec.preview_png_sha256}/png`;
-    }
-    if (this.snapshot || rec || node.execution_class === 'provider') return null;
-    for (const r of this.runs) {
-      if (r.pipeline_id === this.selectedPipeline) {
-        const hit = r.nodes[node.id]?.preview_png_sha256;
-        if (hit) return `/api/v1/blobs/${hit}/png`;
-      }
     }
     return null;
   }
@@ -414,7 +419,7 @@ export class ArtflowApp extends LitElement {
           const fromRec = run?.nodes[edge.from_node];
           const hiddenChanged = viaHidden.some(changed);
           const hiddenFailed = viaHidden.some((h) => run?.nodes[h]?.status === 'failed');
-          const edgeChanged = changed(edge.from_node) || hiddenChanged;
+          const edgeChanged = this.stale.has(edge.from_node) || viaHidden.some(id=>this.stale.has(id)) || changed(edge.from_node) || hiddenChanged;
           const color = hiddenFailed || fromRec?.status === 'failed'
             ? '#ef4444'
             : edgeChanged
@@ -606,6 +611,7 @@ export class ArtflowApp extends LitElement {
         </div>
         ${this.editActions(node,pipe)}
         ${this.renderContent(node)}
+        ${this.stale.has(node.id) && !this.content(node) && !this.nodePreviewUrl(node,rec) ? html`<p>Inputs changed. Run to refresh this output.</p>` : nothing}
         ${this.renderRun(node)}
         ${previewUrl
           ? html`

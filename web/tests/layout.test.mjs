@@ -37,3 +37,20 @@ for (const expanded of [false,true]) {
     }
   });
 }
+
+import {liveOutputs} from '../src/live.ts';
+test('A changed palette invalidates only outputs that depend on that input',()=>{
+  const graph={topo_order:['input','other','image','sheet'],nodes:{
+    input:{execution_class:'loader',bindings:{}},other:{execution_class:'loader',bindings:{}},
+    image:{bindings:{source:[{node:'input'}]}},sheet:{bindings:{images:[{node:'image'}]}},
+  }};
+  const run={graph,nodes:Object.fromEntries(graph.topo_order.map(id=>[id,{work_key:id}]))};
+  const keys={input:'edited',other:'other'};
+  const before=liveOutputs(graph,[run],keys);
+  assert.deepEqual([...before.stale],['input','image','sheet']);
+  assert.equal(before.nodes.other.work_key,'other');
+  const refreshed={graph,nodes:{input:{work_key:'edited'},image:{work_key:'new-image'}}};
+  const after=liveOutputs(graph,[refreshed,run],keys);
+  assert.deepEqual([...after.stale],['sheet']);
+  assert.equal(after.nodes.image.work_key,'new-image');
+});
