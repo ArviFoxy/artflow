@@ -154,3 +154,5 @@ p {color:var(--muted);font-size:13px}
 .node-card.stale {border-color:#efaf57;box-shadow:0 0 0 1.5px #efaf57aa}
 .preview-box.stale {outline:1.5px solid #efaf57;outline-offset:-1px}
 .params {margin-top:16px}
+
+.node-content.error {color:var(--err)}

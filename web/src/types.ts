@@ -155,7 +155,7 @@ export interface PinnedEntry {
   model: string;
 }
 
-export type ContentPreview = {kind:'color'; hex:string} | {kind:'yaml' | 'text'; text:string};
+export type ContentPreview = {kind:'color'; hex:string} | {kind:'yaml' | 'text' | 'error'; text:string};
 
 export interface ProjectPayload {
   paid_enabled: boolean;

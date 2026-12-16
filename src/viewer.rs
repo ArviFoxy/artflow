@@ -110,18 +110,18 @@ async fn viewer_security_guard(req: axum::extract::Request, next: Next) -> Respo
   resp
 }
 
-/// Use the actual loader and concatenation implementations for live inputs.
+/// Evaluate live text with the same pure nodes as the runner.
 /// For a saved run only read outputs that belong to its immutable record.
 fn collect_pipeline_node_previews(
   pipe: &ResolvedPipeline,
   snapshot: Option<(&Store, &crate::store::RunRecord)>,
 ) -> BTreeMap<String, serde_json::Value> {
   let mut previews = BTreeMap::new();
-  let mut texts = BTreeMap::<String, Value>::new();
+  let mut values = BTreeMap::<(String, String), Value>::new();
   for id in &pipe.topo_order {
     let node = &pipe.nodes[id];
     let socket = match node.uses.as_str() {
-      "core.load_text@1" | "text.concat@1" => "text",
+      "core.load_text@1" | "text.concat@1" | "text.format@1" => "text",
       "core.load_yaml@1" => "data",
       _ => continue,
     };
@@ -131,35 +131,49 @@ fn collect_pipeline_node_previews(
         .get(id)
         .and_then(|record| record.outputs.get(socket))
         .and_then(|meta| store.load_value(meta).ok())
-    } else if node.uses == "text.concat@1" {
-      let Some(parts) = node.bindings.get("parts").and_then(|refs| {
-        refs
-          .iter()
-          .map(|r| texts.get(&r.node).cloned())
-          .collect::<Option<Vec<_>>>()
-      }) else {
-        continue;
+    } else if matches!(node.uses.as_str(), "text.concat@1" | "text.format@1") {
+      let op: &dyn LocalNode = match node.uses.as_str() {
+        "text.concat@1" => &crate::nodes::loaders::TextConcatNode,
+        _ => &crate::nodes::format::FormatString,
       };
-      let inputs = BTreeMap::from([("parts".into(), Value::List(parts))]);
-      crate::nodes::loaders::TextConcatNode
-        .execute(&NodeContext {
-          node_id: id,
-          inputs: &inputs,
-          params: &node.params,
+      let inputs = node
+        .inputs
+        .iter()
+        .map(|socket| {
+          let refs = node.bindings.get(&socket.name)?;
+          let mut resolved = refs
+            .iter()
+            .map(|r| values.get(&(r.node.clone(), r.socket.clone())).cloned());
+          let value = if matches!(socket.value_type, crate::ValueType::List(_)) {
+            Value::List(resolved.collect::<Option<Vec<_>>>()?)
+          } else {
+            resolved.next()??
+          };
+          Some((socket.name.clone(), value))
         })
-        .ok()
-        .and_then(|mut out| out.values.remove(socket))
+        .collect::<Option<BTreeMap<_, _>>>();
+      let Some(inputs) = inputs else { continue };
+      match op.execute(&NodeContext {
+        node_id: id,
+        inputs: &inputs,
+        params: &node.params,
+      }) {
+        Ok(mut out) => out.values.remove(socket),
+        Err(e) => {
+          previews.insert(id.clone(), json!({"kind":"error","text":e.to_string()}));
+          continue;
+        }
+      }
     } else {
       execute_loader(node)
         .ok()
         .and_then(|(mut out, _)| out.values.remove(socket))
     };
+    if let Some(v) = &value {
+      values.insert((id.clone(), socket.into()), v.clone());
+    }
     let preview = match value {
-      Some(Value::Text(text)) => {
-        let preview = json!({"kind":"text","text":text});
-        texts.insert(id.clone(), Value::Text(text));
-        preview
-      }
+      Some(Value::Text(text)) => json!({"kind":"text","text":text}),
       Some(Value::Struct { json: val, .. }) => {
         if let Some(hex) = val.as_str()
           && hex.len() == 7

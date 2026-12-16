@@ -159,6 +159,10 @@ impl<'a> NodeContext<'a> {
 /// Pure local node trait implemented by framework and host domain nodes.
 pub trait LocalNode: Send + Sync {
   fn descriptor(&self) -> NodeDescriptor;
+
+  /// Opt in to additional named sockets whose types are inferred from their sources.
+  fn accepts_named_input(&self, _name: &str, _ty:&ValueType) -> bool { false }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput>;
 }
 
@@ -647,27 +651,30 @@ pub fn load_and_validate_pipeline(
 
   for (node_id, spec) in &file.nodes {
     let desc = registry.descriptor(&spec.uses).unwrap();
-    let input_specs: BTreeMap<&str, &SocketSpec> = desc
-      .inputs
-      .iter()
-      .map(|s| (s.name.as_str(), s))
-      .collect();
-
-    // Check unknown input sockets.
-    for in_name in spec.inputs.keys() {
-      if !input_specs.contains_key(in_name.as_str()) {
-        return Err(ArtflowError::Validation {
-          path: canon_path.clone(),
-          node: node_id.clone(),
-          socket: in_name.clone(),
-          message: format!("Unknown input socket `{in_name}` on `{}`", spec.uses),
-        });
+    let mut inputs = desc.inputs.clone();
+    for (name, binding) in &spec.inputs {
+      if desc.inputs.iter().any(|s| &s.name == name) { continue; }
+      if let Some(local) = registry.local_node(&spec.uses)
+        && let InputBinding::Single(raw) = binding
+      {
+        let socket = parse_socket_ref(&canon_path, node_id, name, raw)?;
+        let ty = resolve_output_type(&canon_path, node_id, name, &socket, &nodes)?;
+        if local.accepts_named_input(name, &ty) {
+          inputs.push(SocketSpec::required(name, ty));
+          continue;
+        }
       }
+      return Err(ArtflowError::Validation {
+        path: canon_path.clone(),
+        node: node_id.clone(),
+        socket: name.clone(),
+        message: format!("Unknown input socket or unsupported binding `{name}` on `{}`", spec.uses),
+      });
     }
 
     // Check all declared input sockets.
     let mut resolved_bindings = BTreeMap::new();
-    for sock_spec in &desc.inputs {
+    for sock_spec in &inputs {
       match spec.inputs.get(&sock_spec.name) {
         None => {
           if !sock_spec.optional {
@@ -779,7 +786,9 @@ pub fn load_and_validate_pipeline(
         }
       }
     }
-    nodes.get_mut(node_id).unwrap().bindings = resolved_bindings;
+    let node = nodes.get_mut(node_id).unwrap();
+    node.inputs = inputs;
+    node.bindings = resolved_bindings;
   }
 
   // Kahn's topological sort with deterministic lexicographical tie-breaking.

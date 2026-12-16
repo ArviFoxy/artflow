@@ -302,7 +302,7 @@ export class ArtflowApp extends LitElement {
       node.uses === 'image.scale_sheet@1' ||
       node.uses === 'image.diff@1';
     const isRef = node.uses === 'core.load_png@1';
-    const w = isWide ? WIDE_CARD_W : isRef ? 172 : content?.kind === 'text' ? 300 : BASE_CARD_W;
+    const w = isWide ? WIDE_CARD_W : isRef ? 172 : content?.kind === 'text' || content?.kind === 'error' ? 300 : BASE_CARD_W;
     const sockRows = Math.max(node.inputs.length, node.outputs.length, 1);
     const headerAndSocks = 28 + 10 + sockRows * 19;
     let thumbH = 0;
@@ -320,7 +320,7 @@ export class ArtflowApp extends LitElement {
     let extra = 0;
     if (hasImg) extra += thumbH + 8;
     if (content?.kind === 'color') extra += 30;
-    if (content?.kind === 'text') extra += 168;
+    if (content?.kind === 'text' || content?.kind === 'error') extra += 168;
     if (content?.kind === 'yaml') extra += content.text.split('\n').length * 19 + 16;
     if (node.execution_class === 'provider') extra += 36;
     return { w, h: headerAndSocks + extra, thumbH };
@@ -593,8 +593,8 @@ export class ArtflowApp extends LitElement {
   private editorModule?: Promise<unknown>;
   private renderSource(node:ResolvedNode,pipe:ResolvedPipeline){
     if(this.snapshot)return this.renderContent(node);
-    if(node.uses==='text.concat@1')return html`
-      <div class="source-links">${node.bindings.parts.map(({node:id})=>html`
+    if(node.uses==='text.concat@1'||node.uses==='text.format@1')return html`
+      <div class="source-links">${Object.values(node.bindings).flat().map(({node:id})=>html`
         <button @click=${()=>this.selectNode(id)}>${pipe.nodes[id].title} &nearr;</button>`)}</div>
       ${this.renderContent(node)}`;
     const editable=node.execution_class==='loader'

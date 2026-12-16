@@ -169,6 +169,10 @@ artflow verify --locked --offline       rebuild every owned target offline and v
 - **Materialized previews for AI inspection:** `build` and `diff --sheet` mirror target outputs into a gitignored `.artflow/out/` directory inside the active worktree (and return absolute paths in `--json`) so agents can inspect rendered PNGs directly and embed them in chat without touching internal CAS directories or bypassing Artflow.
 - **Paid dispatch safety:** `generate` always dispatches at most one concrete request, writes the `attempts/<id>.json` intent durably *before* sending, performs zero automatic retries, records raw response bytes even on validation failure, and marks timeouts/crashes as `outcome: unknown` rather than guessing.
 
+## Named text inputs
+
+`text.format@1` requires a `template` text socket. Each additional named binding becomes a typed input referenced as `{{name}}`. Text inputs have surrounding whitespace trimmed. Numeric inputs and scalar YAML values are inserted directly, including strings without YAML quotes. The template controls whitespace between fields. Names may contain letters, digits, underscores and hyphens. Missing fields, malformed braces and non-scalar YAML selections fail before generation. Values are never recursively evaluated.
+
 ## Viewer and execution
 
 The Lit viewer reads the resolved graph from Rust. The canvas has no independent copy of the recipe. Select a text, color, YAML or parameter node to edit its tracked source. A composed prompt links to its constituent files. Set `hidden: true` on a node to collapse it by default. The eye reveals the intermediate steps. Dotted connections represent paths through hidden nodes. ELK arranges the group interiors, then routes between frames at their exact boundary ports.
