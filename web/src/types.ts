@@ -46,15 +46,19 @@ export interface ResolvedNode {
   bindings: Record<string, SocketRef[]>;
   params: Record<string, unknown>;
   display_file?: string;
+  display_files?: string[];
   group?: string;
   hidden?: boolean;
+  preview_only?: boolean;
+  ui?: string;
+  secret_name?: string;
+  live_preview?: boolean;
 }
 
 export interface ResolvedPipeline {
   id: string;
   path: string;
   groups?: Record<string, GroupSpec>;
-  preview_background?: string;
   nodes: Record<string, ResolvedNode>;
   edges: ResolvedEdge[];
   topo_order: string[];
@@ -67,6 +71,19 @@ export interface Diagnostic {
   message: string;
 }
 
+export interface StoredOutputMeta {
+  kind: string;
+  png_sha256?: string;
+  json_sha256?: string;
+  blob_sha256?: string;
+  bytes?: number;
+  media_type?: string;
+  extension?: string;
+  width?: number;
+  height?: number;
+  value?: number;
+}
+
 export interface NodeRunRecord {
   node_id: string;
   uses: string;
@@ -75,7 +92,7 @@ export interface NodeRunRecord {
   request_digest: string | null;
   change_reasons: string[];
   elapsed_ms: number;
-  outputs: Record<string, { kind: string; png_sha256?: string; json_sha256?: string; width?: number; height?: number }>;
+  outputs: Record<string, StoredOutputMeta>;
   preview_png_sha256: string | null;
   metrics: Record<string, unknown>;
   diagnostics: Diagnostic[];
@@ -156,12 +173,25 @@ export interface PinnedEntry {
   model: string;
 }
 
-export type ContentPreview = {kind:'color'; hex:string} | {kind:'yaml' | 'text' | 'error'; text:string};
+export type ContentPreview =
+  | { kind: 'color'; hex: string }
+  | { kind: 'scalar'; value: number }
+  | { kind: 'asset'; media_type: string; extension: string; bytes: number }
+  | { kind: 'yaml' | 'text' | 'error'; text: string };
+
+export interface ColorSwatch {
+  id: string;
+  label: string;
+  hex: string;
+}
+
+export type PreviewBackground = 'checker' | 'dark' | 'light' | { node: string };
 
 export interface ProjectPayload {
+  available_secrets: string[];
   paid_enabled: boolean;
-  source_keys: Record<string,Record<string,string>>;
-  node_previews: Record<string,Record<string,ContentPreview>>;
+  source_keys: Record<string, Record<string, string>>;
+  node_previews: Record<string, Record<string, ContentPreview>>;
   project_id: string;
   default_target: string | null;
   owned_dirs: string[];

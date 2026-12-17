@@ -17,6 +17,7 @@ const Dropper = (window as Window & {EyeDropper?:new()=>Picker}).EyeDropper;
 export class ColorStudio extends LitElement {
   protected createRenderRoot(){ return this; }
   @property() initial = '#ffffff';
+  @property() current?: string;
   @property({attribute:false}) swatches: {label:string;hex:string}[]=[];
   @state() private value = '#ffffff';
   @state() private space:Space='oklch';
@@ -24,17 +25,46 @@ export class ColorStudio extends LitElement {
   @state() private harmony='Tones';
   @state() private invalid=false;
   private wheel?:iro.ColorPicker;
+  private syncingWheel = false;
 
   connectedCallback(){
     super.connectedCallback();
-    this.value = this.initial;
+    const start = this.current && /^#[\da-f]{6}$/i.test(this.current) ? this.current.toLowerCase() : this.initial;
+    this.value = start;
   }
   firstUpdated(){
     this.wheel=iro.ColorPicker(this.querySelector<HTMLElement>('.wheel')!,{
-      color:this.initial,width:264,handleRadius:9,padding:7,sliderSize:13,margin:24,
+      color:this.value,width:264,handleRadius:9,padding:7,sliderSize:13,margin:24,
       layout:[{component:iro.ui.Wheel,options:{wheelLightness:false}},{component:iro.ui.Slider,options:{sliderType:'value'}}]
     });
-    this.wheel.on('input:change',(c:iro.Color)=>this.choose(c.hexString,false));
+    this.wheel.on('input:change',(c:iro.Color)=>{
+      if(this.syncingWheel)return;
+      this.choose(c.hexString,false);
+    });
+  }
+  protected updated(changed: Map<string, unknown>){
+    if(changed.has('current') && this.current && /^#[\da-f]{6}$/i.test(this.current)){
+      const next = this.current.toLowerCase();
+      if(next !== this.value){
+        this.value = next;
+        this.invalid = false;
+        const h = new Color(this.value).to('oklch').coords[2];
+        if(h!=null && Number.isFinite(h)) this.hue = h;
+        if(this.wheel){
+          this.syncingWheel = true;
+          this.wheel.color.hexString = this.value;
+          this.syncingWheel = false;
+        }
+        const field = this.querySelector<HTMLInputElement>('.hex-field');
+        if(field && field !== document.activeElement) field.value = this.value;
+      }
+    }
+  }
+  private onInputKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Enter' || e.key === 'Escape') {
+      e.stopPropagation();
+      if (e.key === 'Escape') (e.currentTarget as HTMLElement).blur();
+    }
   }
   private choose(next:string,sync=true){
     const color = next.trim().replace(/^#?/,'#');
@@ -43,7 +73,11 @@ export class ColorStudio extends LitElement {
       this.value=color.toLowerCase();
       const h = new Color(this.value).to('oklch').coords[2];
       if(h!=null && Number.isFinite(h)) this.hue=h;
-      if(sync && this.wheel) this.wheel.color.hexString=this.value;
+      if(sync && this.wheel){
+        this.syncingWheel = true;
+        this.wheel.color.hexString=this.value;
+        this.syncingWheel = false;
+      }
       const field=this.querySelector<HTMLInputElement>('.hex-field');
       if(field && field!==document.activeElement) field.value=this.value;
     }
@@ -76,8 +110,8 @@ export class ColorStudio extends LitElement {
       const shown=v.toFixed(step===1?0:3);
       return html`<label class="channel">
         <span>${name}</span>
-        <input type="range" min="0" max=${max} step=${step} .value=${shown} style="background:linear-gradient(90deg,${ramp})" @input=${update} />
-        <input type="number" aria-label=${name+' value'} min="0" max=${max} step=${step} .value=${shown} @change=${update} />
+        <input type="range" min="0" max=${max} step=${step} .value=${shown} style="background:linear-gradient(90deg,${ramp})" @input=${update} @keydown=${this.onInputKeyDown} />
+        <input type="number" aria-label=${name+' value'} min="0" max=${max} step=${step} .value=${shown} @change=${update} @keydown=${this.onInputKeyDown} />
       </label>`;
     });
   }
@@ -103,7 +137,8 @@ export class ColorStudio extends LitElement {
           <span style="background:${this.value};color:${ink(this.value)}">New</span>
         </div>
         <div class="color-tools">
-          <input class="hex-field" aria-label="Hex color" aria-invalid=${this.invalid} .value=${this.initial}
+          <input class="hex-field" aria-label="Hex color" aria-invalid=${this.invalid} .value=${this.value}
+            @keydown=${this.onInputKeyDown}
             @input=${(e:Event)=>this.choose((e.target as HTMLInputElement).value,false)}
             @change=${()=>{if(!this.invalid)this.choose(this.value)}} />
           ${Dropper?html`<button title="Sample screen color" aria-label="Sample screen color" @click=${this.sample}>

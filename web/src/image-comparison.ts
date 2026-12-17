@@ -8,17 +8,18 @@ export class ImageComparison extends LitElement {
   @property() heading = '';
   @property() beforeUrl = '';
   @property() afterUrl = '';
-  @property() background = 'checker';
+  @property() bgClass = 'bg-checker';
+  @property() bgStyle = '';
   @property({type: Boolean}) stale = false;
 
   private pair() {
     return html`
       <span class="comparison-item">
-        <img class="bg-${this.background}" src=${this.beforeUrl} alt="Earlier version">
+        <img class=${this.bgClass} style=${this.bgStyle} src=${this.beforeUrl} alt="Earlier version">
         <span>Earlier</span>
       </span>
       ${this.afterUrl ? html`<span class="comparison-item">
-        <img class="bg-${this.background}" src=${this.afterUrl} alt="Current version">
+        <img class=${this.bgClass} style=${this.bgStyle} src=${this.afterUrl} alt="Current version">
         <span>${this.stale ? 'Last rendered' : 'Current'}</span>
       </span>` : nothing}
     `;

@@ -200,7 +200,7 @@ mod tests {
 
   #[test]
   fn oklch_roundtrip_and_mix_are_accurate() {
-    for hex in ["#ff6b35", "#325467", "#ffffff", "#000000", "#8ce5c5"] {
+    for hex in ["#ff6b35", "#2b5972", "#ffffff", "#000000", "#8ce5c5"] {
       let rgb = parse_hex_rgb(hex).unwrap();
       let lab = rgb_to_oklab(rgb);
       let c = lab[1].hypot(lab[2]);

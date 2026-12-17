@@ -11,6 +11,7 @@ export class DirectionDial extends LitElement {
   protected createRenderRoot() { return this; }
   @property({attribute:false}) angles: Angles = {azimuth:0, elevation:0};
   @property({type:Boolean, reflect:true}) editable = false;
+  @property({type:Boolean, reflect:true}) compact = false;
   private drag?: {axis: keyof Angles; pointer: number};
 
   private change(axis: keyof Angles, value: number) {
@@ -57,11 +58,17 @@ export class DirectionDial extends LitElement {
       const field = event.currentTarget as HTMLInputElement;
       if (Number.isFinite(field.valueAsNumber) && field.validity.valid) this.change(axis, field.valueAsNumber);
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Enter' || e.key === 'Escape') {
+        e.stopPropagation();
+        if (e.key === 'Escape') (e.currentTarget as HTMLElement).blur();
+      }
+    };
     return html`<div class="axis-control" data-axis=${axis}>
       <span>${label}</span>
-      <input type="range" aria-label=${label} min=${min} max=${max} step="0.1" style="--progress:${100*(value-min)/(max-min)}%" .value=${String(value)} @input=${input}>
+      <input type="range" aria-label=${label} min=${min} max=${max} step="0.1" style="--progress:${100*(value-min)/(max-min)}%" .value=${String(value)} @input=${input} @keydown=${onKeyDown}>
       <label><input type="number" aria-label="${label} degrees" min=${min} max=${max} step="any"
-        .value=${String(value)} @input=${input}
+        .value=${String(value)} @input=${input} @keydown=${onKeyDown}
         @change=${(e: Event) => (e.currentTarget as HTMLInputElement).value = String(this.angles[axis])}>&deg;</label>
     </div>`;
   }
@@ -118,7 +125,7 @@ export class DirectionDial extends LitElement {
         ${this.handle('elevation',el)}
       </svg>
     </div>
-    ${this.editable ? html`
+    ${this.editable && !this.compact ? html`
       ${axes.map(axis=>this.control(axis))}
       <div class="vector-readout">${['x','y','z'].map(k=>html`<span>${k.toUpperCase()} ${vector[k as keyof typeof vector].toFixed(3)}</span>`)}</div>
     ` : html`<div class="angle-values"><span data-axis="azimuth">Az ${degree(azimuth)}</span>
