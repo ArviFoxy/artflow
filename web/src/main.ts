@@ -120,6 +120,8 @@ export class ArtflowApp extends LitElement {
   private previews: Record<string, NodeRunRecord> = {};
   private live: Record<string, NodeRunRecord> = {};
   private refreshId = 0;
+  private inspectorCache?: { key: string; el: HTMLElement };
+  private assetCache?: { key: string; el: HTMLElement };
 
   constructor() {
     super();
@@ -310,7 +312,7 @@ export class ArtflowApp extends LitElement {
       if (ev.kind === 'run_finished' || ev.kind === 'run_failed') {
         const next = new Map(this.runningNodes);
         if (ev.run_id) next.delete(ev.run_id);
-        else for (const [run, id] of next) if (id === ev.node_id) next.delete(run);
+        else next.clear();
         this.runningNodes = next;
       }
       void this.loadAll();
@@ -462,6 +464,7 @@ export class ArtflowApp extends LitElement {
         const node = pipe.nodes[id];
         if (!node) return nothing;
         const record = run?.nodes[id];
+        const draft = this.drafts.get(this.selectedPipeline, id);
         return html`<graph-node
           .pipelineId=${this.selectedPipeline}
           .node=${node}
@@ -469,7 +472,10 @@ export class ArtflowApp extends LitElement {
           .contentPreview=${this.content(node)}
           .imageUrl=${this.nodePreviewUrl(node, record) ?? undefined}
           .drafts=${this.drafts}
-          .draft=${this.drafts.get(this.selectedPipeline, id)}
+          .draft=${draft}
+          .draftVersion=${draft?.version ?? 0}
+          .draftEditSeq=${draft?.editSeq ?? 0}
+          .draftDirty=${!!draft?.dirty}
           .swatches=${swatches}
           .historical=${historical}
           .status=${running.has(id) ? 'running' : (record?.status ?? 'idle')}
@@ -598,25 +604,51 @@ export class ArtflowApp extends LitElement {
   ) {
     const content = this.content(node);
     const nodeUi = getNodeUi(node);
-    const inspectorEl = nodeUi?.createInspector?.({
-      pipelineId: this.selectedPipeline,
-      pipe,
-      node,
-      record: rec,
-      content,
-      imageUrl: this.nodePreviewUrl(node, rec),
-      selectNode: (id) => this.selectNode(id),
-    });
+    let inspectorEl: HTMLElement | null = null;
+    if (nodeUi?.createInspector) {
+      const contentKey = content ? JSON.stringify(content) : '';
+      const key = `${this.selectedPipeline}::${node.id}::${this.activeRunId ?? 'live'}::${contentKey}`;
+      if (this.inspectorCache?.key === key) {
+        inspectorEl = this.inspectorCache.el;
+      } else {
+        const created = nodeUi.createInspector({
+          pipelineId: this.selectedPipeline,
+          pipe,
+          node,
+          record: rec,
+          content,
+          imageUrl: this.nodePreviewUrl(node, rec),
+          selectNode: (id) => this.selectNode(id),
+        });
+        this.inspectorCache = created ? { key, el: created } : undefined;
+        inspectorEl = created;
+      }
+    } else {
+      this.inspectorCache = undefined;
+    }
 
-    const assetEl =
-      content?.kind === 'asset'
-        ? getValueUi('asset')?.createPreview?.({
+    let assetEl: HTMLElement | null = null;
+    if (content?.kind === 'asset') {
+      const assetUi = getValueUi('asset');
+      if (assetUi?.createPreview) {
+        const metaKey = rec ? JSON.stringify(rec.outputs) : JSON.stringify(content);
+        const key = `${this.selectedPipeline}::${node.id}::${metaKey}`;
+        if (this.assetCache?.key === key) {
+          assetEl = this.assetCache.el;
+        } else {
+          const created = assetUi.createPreview({
             pipelineId: this.selectedPipeline,
             node,
             record: rec,
             content,
-          })
-        : null;
+          });
+          this.assetCache = created ? { key, el: created } : undefined;
+          assetEl = created;
+        }
+      }
+    } else {
+      this.assetCache = undefined;
+    }
 
     if (this.snapshot) {
       return html`${inspectorEl ?? html`<node-value .value=${content}></node-value>`}${assetEl ?? nothing}`;
@@ -1009,7 +1041,11 @@ ${JSON.stringify(
     const run = this.activeRun();
     const historical = this.isHistoricalRun();
     const layout = this.layout;
-    const swatches = pipelineColors(pipe, this.activePreviews());
+    const swatches = pipelineColors(
+      pipe,
+      this.activePreviews(),
+      historical ? undefined : this.drafts
+    );
     const selected = this.selectedNodeId ? pipe?.nodes[this.selectedNodeId] : null;
     const selectedContent = selected ? this.content(selected) : undefined;
     const selectedNodeUi = selected ? getNodeUi(selected) : undefined;

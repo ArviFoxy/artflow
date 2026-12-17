@@ -183,3 +183,59 @@ test('isNodeEditable decides strictly from ValueType and params with zero hardco
     false
   );
 });
+
+test('Forced draft reload never overwrites keystrokes typed while request is in flight', async () => {
+  let resolveReload;
+  let calls = 0;
+  const transport = {
+    async read() {
+      calls++;
+      if (calls === 1) {
+        return { file: 'prompt.txt', revision: 'r1', text: true, value: 'initial' };
+      }
+      return new Promise((res) => {
+        resolveReload = res;
+      });
+    },
+    async save() {},
+  };
+
+  const store = new NodeDraftStore(transport);
+  await store.ensureLoaded('p', 'prompt');
+  const reloadPromise = store.reloadCleanDrafts('p');
+
+  // User starts typing while forced reload is still in flight.
+  store.setText('p', 'prompt', 'user typing');
+  resolveReload({ file: 'prompt.txt', revision: 'r2', text: true, value: 'stale disk' });
+  await reloadPromise;
+
+  assert.equal(store.get('p', 'prompt').draftText, 'user typing');
+  assert.equal(store.isDirty('p', 'prompt'), true);
+});
+
+test('pipelineColors reflects live unsaved color drafts for preview background swatches', async () => {
+  const store = new NodeDraftStore({
+    async read() {
+      return { file: 'palette.yml', revision: 'r1', text: false, value: '#1e3a5f' };
+    },
+    async save() {},
+  });
+  await store.ensureLoaded('demo', 'bg');
+  store.setColor('demo', 'bg', '#22cc88');
+
+  const pipe = {
+    id: 'demo',
+    path: 'demo/pipeline.yml',
+    nodes: { bg: makeNode({ id: 'bg', title: 'Backdrop' }) },
+    edges: [],
+    topo_order: ['bg'],
+    targets: {},
+  };
+  const previews = { bg: { kind: 'color', hex: '#1e3a5f' } };
+  const swatches = pipelineColors(pipe, previews, store);
+  assert.deepEqual(swatches, [{ id: 'bg', label: 'Backdrop', hex: '#22cc88' }]);
+  assert.deepEqual(resolvePreviewBg({ node: 'bg' }, swatches), {
+    cls: '',
+    style: 'background:#22cc88',
+  });
+});

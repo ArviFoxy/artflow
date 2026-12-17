@@ -205,7 +205,7 @@ fn sanitize_error(raw: &str, explicit_key: Option<&str>) -> String {
   out
 }
 
-pub fn dispatch_google(
+pub(crate) fn dispatch_google(
   req: &FrozenProviderRequest,
   secret: Option<&str>,
 ) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
@@ -216,21 +216,15 @@ pub fn dispatch_google(
     )));
   }
 
-  let api_key = match secret {
-    Some(k) if !k.trim().is_empty() => k.trim().to_string(),
-    _ => std::env::var("ARTFLOW_HUMAN_GOOGLE_KEY")
-      .or_else(|_| std::env::var(HUMAN_API_KEY_ENV))
-      .map_err(|_| {
-        ProviderDispatchError::LocalError(format!(
-          "Missing Google API key. Pass `--secret google=<file>` (or set `ARTFLOW_HUMAN_GOOGLE_KEY` / `{HUMAN_API_KEY_ENV}`)."
-        ))
-      })?,
-  };
-  if api_key.trim().is_empty() {
-    return Err(ProviderDispatchError::LocalError(
-      "Google API key is empty".into(),
-    ));
-  }
+  let api_key = secret
+    .map(str::trim)
+    .filter(|k| !k.is_empty())
+    .ok_or_else(|| {
+      ProviderDispatchError::LocalError(format!(
+        "Missing Google API key. Pass `--secret google=<file>` (or set `ARTFLOW_HUMAN_GOOGLE_KEY` / `{HUMAN_API_KEY_ENV}`)."
+      ))
+    })?
+    .to_string();
 
   let payload = build_request_payload(req);
   let agent = ureq::Agent::config_builder()
@@ -293,6 +287,10 @@ impl ProviderNode for GoogleImageNode {
 
   fn secret_name(&self) -> Option<&str> {
     Some("google")
+  }
+
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["model", "size", "aspect_ratio", "background", "seed"])
   }
 
   fn price_note(&self) -> String {

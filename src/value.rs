@@ -371,6 +371,70 @@ pub enum StoredValueMeta {
 }
 
 impl StoredValueMeta {
+  /// Computes the exact `StoredValueMeta` for `val` purely in memory without writing blobs.
+  pub fn from_value_dry(val: &Value) -> Result<Self> {
+    match val {
+      Value::Scalar(v) => Ok(Self::Scalar { value: *v }),
+      Value::Text(s) => {
+        let bytes = s.as_bytes();
+        Ok(Self::Text {
+          blob_sha256: sha256_hex(bytes),
+          bytes: bytes.len(),
+        })
+      }
+      Value::Params(json) => {
+        let _ = canonical_json_bytes(json)?;
+        let json_bytes = serde_json::to_vec(json)
+          .map_err(|e| ArtflowError::Other(format!("Serialize params json: {e}")))?;
+        Ok(Self::Params {
+          json_sha256: sha256_hex(&json_bytes),
+        })
+      }
+      Value::Asset(asset) => Ok(Self::Asset {
+        blob_sha256: sha256_hex(&asset.bytes),
+        bytes: asset.bytes.len(),
+        media_type: asset.media_type.clone(),
+        extension: asset.extension.clone(),
+        metadata: asset.metadata.clone(),
+      }),
+      Value::Image(img) => {
+        let png_bytes = img.encode_png()?;
+        Ok(Self::Image {
+          png_sha256: sha256_hex(&png_bytes),
+          width: img.width,
+          height: img.height,
+          color_space: img.color_space,
+          alpha: img.alpha,
+        })
+      }
+      Value::List(items) => {
+        let mut stored = Vec::with_capacity(items.len());
+        for item in items {
+          stored.push(Self::from_value_dry(item)?);
+        }
+        Ok(Self::List { items: stored })
+      }
+      Value::Struct {
+        type_name,
+        json,
+        payload,
+      } => {
+        let json_bytes = serde_json::to_vec(json)
+          .map_err(|e| ArtflowError::Other(format!("Serialize struct json: {e}")))?;
+        let payload_sha256 = if payload.is_empty() {
+          None
+        } else {
+          Some(sha256_hex(payload))
+        };
+        Ok(Self::Struct {
+          type_name: type_name.clone(),
+          json_sha256: sha256_hex(&json_bytes),
+          payload_sha256,
+        })
+      }
+    }
+  }
+
   /// Returns the primary content digest used for downstream work keys.
   pub fn content_digest(&self) -> Result<String> {
     let val = serde_json::to_value(self)

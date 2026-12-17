@@ -115,6 +115,10 @@ impl LocalNode for ColorValueNode {
     true
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["color"])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let raw = ctx.param_str("color")?;
     let rgb = parse_hex_rgb(raw)?;
@@ -142,6 +146,10 @@ impl LocalNode for ColorMixNode {
 
   fn live_preview(&self) -> bool {
     true
+  }
+
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["factor", "lightness_delta", "chroma_scale", "hue_shift"])
   }
 
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {

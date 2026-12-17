@@ -149,6 +149,9 @@ export class GraphNode extends NodePart {
   @property({ attribute: false }) imageUrl?: string;
   @property({ attribute: false }) drafts?: NodeDraftStore;
   @property({ attribute: false }) draft?: NodeDraftState;
+  @property({ type: Number }) draftVersion = 0;
+  @property({ type: Number }) draftEditSeq = 0;
+  @property({ type: Boolean }) draftDirty = false;
   @property({ attribute: false }) swatches: ColorSwatch[] = [];
   @property({ type: Boolean }) historical = false;
   @property() status: NodeStatus | 'idle' = 'idle';

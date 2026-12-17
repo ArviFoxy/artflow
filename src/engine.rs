@@ -100,7 +100,7 @@ pub fn collect_git_provenance(project: &LoadedProject) -> GitProvenance {
 
   let branch = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "detached".into());
   let commit = run_git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "uncommitted".into());
-  let porcelain = run_git_raw(&["status", "--porcelain"]).unwrap_or_default();
+  let porcelain = run_git_raw(&["status", "--porcelain=v1", "-z", "-uall"]).unwrap_or_default();
 
   let manifest_rel = project
     .manifest_dir
@@ -112,21 +112,37 @@ pub fn collect_git_provenance(project: &LoadedProject) -> GitProvenance {
   let mut dirty_files = Vec::new();
   let mut node_code_changed = false;
 
-  for line in porcelain.lines() {
-    if line.len() < 4 {
+  let mut entries = porcelain.split('\0').peekable();
+  while let Some(entry) = entries.next() {
+    if entry.len() < 4 {
       continue;
     }
-    let status = line[..2].trim().to_string();
-    let rel_path = line[3..]
-      .trim()
-      .trim_matches('"')
+    let xy = &entry[..2];
+    let status = xy.trim().to_string();
+    let rel_path = entry[3..]
       .replace('\\', "/")
       .trim_end_matches('/')
       .to_string();
+    // Renames/copies in `-z` format follow with a second NUL-terminated source path.
+    let orig_path = if xy.starts_with('R')
+      || xy.starts_with('C')
+      || xy.ends_with('R')
+      || xy.ends_with('C')
+    {
+      entries
+        .next()
+        .map(|s| s.replace('\\', "/").trim_end_matches('/').to_string())
+    } else {
+      None
+    };
     if rel_path.starts_with(".artflow/") || rel_path == ".artflow" {
       continue;
     }
-    if matches_code_path(&rel_path, &project.code_paths, &manifest_rel) {
+    if matches_code_path(&rel_path, &project.code_paths, &manifest_rel)
+      || orig_path
+        .as_deref()
+        .is_some_and(|p| matches_code_path(p, &project.code_paths, &manifest_rel))
+    {
       node_code_changed = true;
     }
     let diff_excerpt = if rel_path.ends_with(".yml")
@@ -348,8 +364,8 @@ pub fn plan_target(
           dirty_nodes.insert(node_id.clone());
         }
         for (sock, val) in out.values {
-          let stored = store.store_value(&val)?;
-          known_digests.insert((node_id.clone(), sock), stored.content_digest()?);
+          let meta = StoredValueMeta::from_value_dry(&val)?;
+          known_digests.insert((node_id.clone(), sock), meta.content_digest()?);
         }
         items.push(PlanNodeItem {
           node_id: node_id.clone(),
@@ -379,6 +395,13 @@ pub fn plan_target(
           if let Some(entry) = store.get_work(&wk)? {
             for (sock, meta) in &entry.outputs {
               known_digests.insert((node_id.clone(), sock.clone()), meta.content_digest()?);
+            }
+            if prev_run
+              .as_ref()
+              .and_then(|r| r.nodes.get(node_id))
+              .is_some_and(|p| p.work_key != wk)
+            {
+              dirty_nodes.insert(node_id.clone());
             }
             let reasons = diff_reasons_against_previous(
               node,
@@ -650,6 +673,46 @@ fn execute_graph(
     }),
   );
 
+  struct RunFinishGuard<'a> {
+    store: &'a Store,
+    pipeline_id: &'a str,
+    run_id: String,
+    target_name: &'a str,
+    active_node: Option<String>,
+    armed: bool,
+  }
+  impl Drop for RunFinishGuard<'_> {
+    fn drop(&mut self) {
+      if !self.armed {
+        return;
+      }
+      if let Some(node_id) = &self.active_node {
+        let _ = self.store.append_event(
+          "node_finished",
+          self.pipeline_id,
+          Some(&self.run_id),
+          Some(node_id),
+          json!({ "status": "failed" }),
+        );
+      }
+      let _ = self.store.append_event(
+        "run_finished",
+        self.pipeline_id,
+        Some(&self.run_id),
+        None,
+        json!({ "status": "failed", "target": self.target_name }),
+      );
+    }
+  }
+  let mut run_guard = RunFinishGuard {
+    store,
+    pipeline_id,
+    run_id: run_id.clone(),
+    target_name,
+    active_node: None,
+    armed: true,
+  };
+
   let mut live_values: BTreeMap<(String, String), Value> = BTreeMap::new();
   let mut live_metas: BTreeMap<(String, String), StoredValueMeta> = BTreeMap::new();
   let mut node_records: BTreeMap<String, NodeRunRecord> = BTreeMap::new();
@@ -707,6 +770,7 @@ fn execute_graph(
       continue;
     }
 
+    run_guard.active_node = Some(node_id.clone());
     let _ = store.append_event(
       "node_started",
       pipeline_id,
@@ -726,7 +790,18 @@ fn execute_graph(
       .collect();
 
     match node.execution_class {
-      ExecutionClass::Loader => match execute_loader_node(node, registry) {
+      ExecutionClass::Loader => match execute_loader_node(node, registry).and_then(|(out, digest)| {
+        for sock in &node.outputs {
+          if !sock.optional && !out.values.contains_key(&sock.name) {
+            return Err(ArtflowError::NodeExecution {
+              node: node.id.clone(),
+              node_type: node.uses.clone(),
+              message: format!("Loader omitted declared output socket `{}`", sock.name),
+            });
+          }
+        }
+        Ok((out, digest))
+      }) {
         Ok((out, loader_digest)) => {
           let wk = compute_local_work_key(node, &BTreeMap::new(), Some(&loader_digest))?;
           let reasons =
@@ -817,13 +892,51 @@ fn execute_graph(
       },
       ExecutionClass::Local => {
         let mut input_digests = BTreeMap::new();
+        let mut missing_upstream: Option<String> = None;
         for (sock, refs) in &node.bindings {
           let mut digs = Vec::with_capacity(refs.len());
           for r in refs {
-            let meta = &live_metas[&(r.node.clone(), r.socket.clone())];
+            let Some(meta) = live_metas.get(&(r.node.clone(), r.socket.clone())) else {
+              missing_upstream = Some(format!(
+                "Upstream node `{}` did not produce output socket `{}`",
+                r.node, r.socket
+              ));
+              break;
+            };
             digs.push(meta.content_digest()?);
           }
+          if missing_upstream.is_some() {
+            break;
+          }
           input_digests.insert(sock.clone(), digs);
+        }
+        if let Some(err_msg) = missing_upstream {
+          failed_or_blocked = true;
+          overall_status = "failed".into();
+          let rec = NodeRunRecord {
+            node_id: node_id.clone(),
+            uses: node.uses.clone(),
+            status: NodeStatus::Failed,
+            work_key: String::new(),
+            request_digest: None,
+            change_reasons: vec!["missing upstream output".into()],
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            outputs: BTreeMap::new(),
+            preview_png_sha256: None,
+            metrics: BTreeMap::new(),
+            diagnostics: vec![],
+            error: Some(err_msg),
+          };
+          let _ = store.append_event(
+            "node_finished",
+            pipeline_id,
+            Some(&run_id),
+            Some(node_id),
+            json!({ "status": rec.status, "error": rec.error }),
+          );
+          run_guard.active_node = None;
+          node_records.insert(node_id.clone(), rec);
+          continue;
         }
         let resolved_inputs = gather_node_inputs(node, &live_values)?;
 
@@ -883,7 +996,18 @@ fn execute_graph(
             inputs: &resolved_inputs,
             params: &node.params,
           };
-          match local_impl.execute(&ctx) {
+          match local_impl.execute(&ctx).and_then(|out| {
+            for sock in &node.outputs {
+              if !sock.optional && !out.values.contains_key(&sock.name) {
+                return Err(ArtflowError::NodeExecution {
+                  node: node.id.clone(),
+                  node_type: node.uses.clone(),
+                  message: format!("Node omitted declared output socket `{}`", sock.name),
+                });
+              }
+            }
+            Ok(out)
+          }) {
             Ok(out) => {
               let mut stored_outputs = BTreeMap::new();
               for (sock, val) in out.values {
@@ -982,13 +1106,6 @@ fn execute_graph(
           .filter(|_| selected == Some(node_id.as_str()))
         {
           if frozen.request_digest != options.expected_request_digest {
-            let _ = store.append_event(
-              "node_finished",
-              pipeline_id,
-              Some(&run_id),
-              Some(node_id),
-              json!({"status":"failed"}),
-            );
             return Err(ArtflowError::PaidBlocked(
               "The inputs changed. Review the updated request before confirming.".into(),
             ));
@@ -1022,6 +1139,7 @@ fn execute_graph(
           };
           let mut outputs = BTreeMap::new();
           let mut preview = None;
+          let mut attempt_error = att.error.clone();
           let status = if att.outcome == AttemptOutcome::Succeeded {
             if let Some(h) = &att.output_png_sha256 {
               let bytes = store.get_blob(h)?;
@@ -1031,8 +1149,13 @@ fn execute_graph(
               live_metas.insert((node_id.clone(), out_sock.clone()), meta.clone());
               outputs.insert(out_sock, meta);
               preview = primary_preview_png(&outputs).or_else(|| Some(h.clone()));
+              NodeStatus::Succeeded
+            } else {
+              failed_or_blocked = true;
+              overall_status = "failed".into();
+              attempt_error = Some("Provider reported success without output artifact".into());
+              NodeStatus::Failed
             }
-            NodeStatus::Succeeded
           } else {
             failed_or_blocked = true;
             overall_status = "failed".into();
@@ -1053,7 +1176,7 @@ fn execute_graph(
             preview_png_sha256: preview.clone(),
             metrics,
             diagnostics: vec![],
-            error: att.error.clone(),
+            error: attempt_error,
           };
           let _ = store.append_event(
             "node_finished",
@@ -1208,6 +1331,7 @@ fn execute_graph(
         }
       }
     }
+    run_guard.active_node = None;
   }
 
   let target_output = live_metas
@@ -1244,6 +1368,7 @@ fn execute_graph(
     materialized_outputs,
   };
   store.save_run(&run)?;
+  run_guard.armed = false;
   let _ = store.append_event(
     "run_finished",
     pipeline_id,

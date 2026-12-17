@@ -122,17 +122,31 @@ export function clearNodeUiRegistry() {
   valueUis.clear();
 }
 
-/** Collects every color-valued node in the active pipeline from live previews. */
+function draftHexOverride(draft?: NodeDraftState): string | null {
+  if (!draft?.dirty) return null;
+  if (typeof draft.value === 'string' && /^#[0-9a-f]{6}$/i.test(draft.value)) {
+    return draft.value;
+  }
+  if (draft.value && typeof draft.value === 'object' && 'color' in draft.value) {
+    const c = (draft.value as { color?: unknown }).color;
+    if (typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c)) return c;
+  }
+  return null;
+}
+
+/** Collects every color-valued node in the active pipeline from live previews (including unsaved drafts). */
 export function pipelineColors(
   pipe: ResolvedPipeline | null,
-  previews: Record<string, ContentPreview> | undefined
+  previews: Record<string, ContentPreview> | undefined,
+  drafts?: NodeDraftStore
 ): ColorSwatch[] {
   if (!pipe || !previews) return [];
   const out: ColorSwatch[] = [];
   for (const id of pipe.topo_order) {
     const preview = previews[id];
     if (preview?.kind === 'color') {
-      out.push({ id, label: pipe.nodes[id]?.title ?? id, hex: preview.hex });
+      const hex = draftHexOverride(drafts?.get(pipe.id, id)) ?? preview.hex;
+      out.push({ id, label: pipe.nodes[id]?.title ?? id, hex });
     }
   }
   return out;

@@ -42,6 +42,10 @@ impl LocalNode for ParamsMergeNode {
     true
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&[])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let items = ctx.input("items")?.as_list()?;
     if items.is_empty() {
@@ -71,6 +75,10 @@ impl LocalNode for ParamsPickNode {
 
   fn live_preview(&self) -> bool {
     true
+  }
+
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["key"])
   }
 
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {

@@ -812,15 +812,29 @@ async fn api_events_sse(
 fn serve_static_asset(state: &ViewerState, rel: &str) -> Response {
   let clean = rel.trim_start_matches('/');
   let target = if clean.is_empty() { "index.html" } else { clean };
-  if target.contains("..") || target.contains('\\') {
+  if target.contains('\\')
+    || std::path::Path::new(target)
+      .components()
+      .any(|c| !matches!(c, std::path::Component::Normal(_)))
+  {
     return (StatusCode::BAD_REQUEST, "Invalid asset path").into_response();
   }
 
+  let canon_dist = std::fs::canonicalize(&state.web_dist_dir).ok();
+  let safe_read = |path: &std::path::Path| -> Option<Vec<u8>> {
+    let dist = canon_dist.as_ref()?;
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.starts_with(dist) {
+      return None;
+    }
+    std::fs::read(&canon).ok()
+  };
+
   let disk_path = state.web_dist_dir.join(target);
   let is_html_route = target == "index.html" || !target.contains('.');
-  let bytes = std::fs::read(&disk_path).ok().or_else(|| {
+  let bytes = safe_read(&disk_path).or_else(|| {
     if !target.contains('.') {
-      std::fs::read(state.web_dist_dir.join("index.html")).ok()
+      safe_read(&state.web_dist_dir.join("index.html"))
     } else {
       None
     }
@@ -861,7 +875,10 @@ fn serve_static_asset(state: &ViewerState, rel: &str) -> Response {
       format!("{meta_tag}{html_str}")
     };
     return (
-      [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+      [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+      ],
       injected,
     )
       .into_response();
@@ -876,10 +893,17 @@ fn serve_static_asset(state: &ViewerState, rel: &str) -> Response {
   } else if target.ends_with(".png") {
     "image/png"
   } else {
-    "text/html; charset=utf-8"
+    "application/octet-stream"
   };
 
-  ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+  (
+    [
+      (header::CONTENT_TYPE, mime),
+      (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ],
+    bytes,
+  )
+    .into_response()
 }
 
 async fn static_root(State(state): State<Arc<ViewerState>>) -> Response {

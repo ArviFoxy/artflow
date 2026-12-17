@@ -73,13 +73,17 @@ pub fn freeze_openai_request(
   })
 }
 
-/// Builds the OpenAI Images API JSON request payload (pure function, fixture-testable).
+/// Builds the OpenAI Images API `/v1/images/generations` JSON request payload (fixture-testable).
 pub fn build_request_payload(req: &FrozenProviderRequest) -> serde_json::Value {
   let mut body = serde_json::Map::new();
   body.insert("model".into(), json!(req.model));
   body.insert("prompt".into(), json!(req.prompt_text));
   body.insert("n".into(), json!(1));
-  body.insert("output_format".into(), json!("png"));
+  if req.model.starts_with("dall-e-") {
+    body.insert("response_format".into(), json!("b64_json"));
+  } else {
+    body.insert("output_format".into(), json!("png"));
+  }
   if let Some(size) = req.params.get("size").and_then(serde_json::Value::as_str) {
     body.insert("size".into(), json!(size));
   }
@@ -93,18 +97,60 @@ pub fn build_request_payload(req: &FrozenProviderRequest) -> serde_json::Value {
   {
     body.insert("background".into(), json!(background));
   }
-  if !req.input_pngs.is_empty() {
-    let encoded: Vec<serde_json::Value> = req
-      .input_pngs
-      .iter()
-      .map(|png| {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
-        json!(format!("data:image/png;base64,{b64}"))
-      })
-      .collect();
-    body.insert("image".into(), serde_json::Value::Array(encoded));
-  }
   serde_json::Value::Object(body)
+}
+
+/// Builds an RFC 7578 `multipart/form-data` body for `/v1/images/edits` (fixture-testable).
+pub fn build_edits_multipart_payload(req: &FrozenProviderRequest, boundary: &str) -> Vec<u8> {
+  let mut body = Vec::new();
+  let mut push_field = |name: &str, value: &str| {
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+      format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(value.as_bytes());
+    body.extend_from_slice(b"\r\n");
+  };
+  push_field("model", &req.model);
+  push_field("prompt", &req.prompt_text);
+  push_field("n", "1");
+  if req.model.starts_with("dall-e-") {
+    push_field("response_format", "b64_json");
+  } else {
+    push_field("output_format", "png");
+  }
+  if let Some(size) = req.params.get("size").and_then(serde_json::Value::as_str) {
+    push_field("size", size);
+  }
+  if let Some(quality) = req.params.get("quality").and_then(serde_json::Value::as_str) {
+    push_field("quality", quality);
+  }
+  if let Some(background) = req
+    .params
+    .get("background")
+    .and_then(serde_json::Value::as_str)
+  {
+    push_field("background", background);
+  }
+  let image_field = if req.input_pngs.len() > 1 {
+    "image[]"
+  } else {
+    "image"
+  };
+  for (i, png) in req.input_pngs.iter().enumerate() {
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+      format!(
+        "Content-Disposition: form-data; name=\"{image_field}\"; filename=\"input_{i}.png\"\r\n\
+         Content-Type: image/png\r\n\r\n"
+      )
+      .as_bytes(),
+    );
+    body.extend_from_slice(png);
+    body.extend_from_slice(b"\r\n");
+  }
+  body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+  body
 }
 
 /// Parses an OpenAI Images API JSON response and extracts the first returned PNG image.
@@ -164,7 +210,7 @@ pub fn parse_response_payload(
   })
 }
 
-pub fn dispatch_openai(
+pub(crate) fn dispatch_openai(
   req: &FrozenProviderRequest,
   secret: Option<&str>,
 ) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
@@ -176,34 +222,50 @@ pub fn dispatch_openai(
     )));
   }
 
-  let api_key = match secret {
-    Some(k) if !k.trim().is_empty() => k.trim().to_string(),
-    _ => std::env::var(HUMAN_API_KEY_ENV).map_err(|_| {
+  let api_key = secret
+    .map(str::trim)
+    .filter(|k| !k.is_empty())
+    .ok_or_else(|| {
       ProviderDispatchError::LocalError(format!(
         "Missing OpenAI API key. Pass `--secret openai=<file>` (or set `{HUMAN_API_KEY_ENV}`)."
       ))
-    })?,
-  };
+    })?
+    .to_string();
 
-  let payload = build_request_payload(req);
   let agent = ureq::Agent::config_builder()
     .timeout_global(Some(std::time::Duration::from_secs(120)))
     .http_status_as_error(false)
     .build()
     .new_agent();
 
-  let mut response = agent
-    .post(&req.endpoint)
-    .header("authorization", &format!("Bearer {}", api_key.trim()))
-    .header("content-type", "application/json")
-    .send_json(&payload)
-    .map_err(|e| ProviderDispatchError::UnknownOutcome {
-      message: redact_secret(
-        &format!("Transport error after dispatch (never auto-retried): {e}"),
-        Some(&api_key),
-      ),
-    })?;
+  let mut response = if req.input_pngs.is_empty() {
+    let payload = build_request_payload(req);
+    agent
+      .post(&req.endpoint)
+      .header("authorization", &format!("Bearer {}", api_key.trim()))
+      .header("content-type", "application/json")
+      .send_json(&payload)
+  } else {
+    let boundary = format!("artflow-{}", uuid::Uuid::new_v4().simple());
+    let body = build_edits_multipart_payload(req, &boundary);
+    agent
+      .post(&req.endpoint)
+      .header("authorization", &format!("Bearer {}", api_key.trim()))
+      .header("content-type", &format!("multipart/form-data; boundary={boundary}"))
+      .send(&body[..])
+  }
+  .map_err(|e| ProviderDispatchError::UnknownOutcome {
+    message: redact_secret(
+      &format!("Transport error after dispatch (never auto-retried): {e}"),
+      Some(&api_key),
+    ),
+  })?;
 
+  let header_request_id = response
+    .headers()
+    .get("x-request-id")
+    .and_then(|v| v.to_str().ok())
+    .map(str::to_string);
   let status = response.status().as_u16();
   let raw_bytes = response
     .body_mut()
@@ -227,7 +289,11 @@ pub fn dispatch_openai(
     });
   }
 
-  parse_response_payload(&raw_bytes)
+  let mut parsed = parse_response_payload(&raw_bytes)?;
+  if let Some(req_id) = header_request_id {
+    parsed.provider_request_id = Some(req_id);
+  }
+  Ok(parsed)
 }
 
 pub struct OpenAiImageNode;
@@ -249,6 +315,10 @@ impl ProviderNode for OpenAiImageNode {
 
   fn secret_name(&self) -> Option<&str> {
     Some("openai")
+  }
+
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["model", "size", "quality", "background"])
   }
 
   fn price_note(&self) -> String {

@@ -22,6 +22,10 @@ impl LocalNode for TextValueNode {
     true
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["text"])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let raw = ctx.param_str("text")?;
     let normalized = raw.replace("\r\n", "\n");
@@ -52,6 +56,10 @@ impl LocalNode for TextConcatNode {
 
   fn live_preview(&self) -> bool {
     true
+  }
+
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["separator"])
   }
 
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
@@ -119,6 +127,10 @@ impl LocalNode for FormatString {
 
   fn live_preview(&self) -> bool {
     true
+  }
+
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["optional"])
   }
 
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {

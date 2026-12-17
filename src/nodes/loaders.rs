@@ -21,6 +21,10 @@ impl LoaderNode for LoadPngNode {
     }
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["file"])
+  }
+
   fn load(&self, ctx: &LoaderContext<'_>) -> Result<(NodeOutput, String)> {
     let file = ctx.primary_file()?;
     let img = ImageData::decode_png(&file.bytes)?;
@@ -47,6 +51,10 @@ impl LoaderNode for LoadTextNode {
       inputs: vec![],
       outputs: vec![SocketSpec::required("text", ValueType::Text)],
     }
+  }
+
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["file"])
   }
 
   fn load(&self, ctx: &LoaderContext<'_>) -> Result<(NodeOutput, String)> {
@@ -80,6 +88,10 @@ impl LoaderNode for LoadYamlNode {
       inputs: vec![],
       outputs: vec![SocketSpec::required("params", ValueType::Params)],
     }
+  }
+
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["file", "key"])
   }
 
   fn load(&self, ctx: &LoaderContext<'_>) -> Result<(NodeOutput, String)> {
@@ -148,6 +160,14 @@ impl LoaderNode for LoadBytesNode {
       inputs: vec![],
       outputs: vec![SocketSpec::required("asset", ValueType::Asset)],
     }
+  }
+
+  fn allow_multiple_files(&self) -> bool {
+    true
+  }
+
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["file", "files", "media_type", "extension"])
   }
 
   fn load(&self, ctx: &LoaderContext<'_>) -> Result<(NodeOutput, String)> {

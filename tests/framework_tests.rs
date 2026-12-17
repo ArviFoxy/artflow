@@ -85,7 +85,7 @@ nodes:
       prompt: prompt.text
       images: [source.rgba, ref1.rgba]
     with:
-      model: gemini-nano-banana-3
+      model: gemini-image-test
       size: 1K
       aspect_ratio: "1:1"
       seed: 42
@@ -506,9 +506,9 @@ fn google_and_openai_payload_serialization_and_response_decoding() {
   let req = FrozenProviderRequest {
     provider: "google".into(),
     endpoint:
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent"
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-image-test:generateContent"
         .into(),
-    model: "gemini-nano-banana-3".into(),
+    model: "gemini-image-test".into(),
     prompt_text: "Paint emblem".into(),
     prompt_sha256: "abc".into(),
     input_pngs: vec![png.clone()],
@@ -524,7 +524,7 @@ fn google_and_openai_payload_serialization_and_response_decoding() {
 
   let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
   let resp_json = json!({
-    "modelVersion": "gemini-nano-banana-3-001",
+    "modelVersion": "gemini-image-test-001",
     "responseId": "resp-123",
     "candidates": [{
       "content": {
@@ -538,7 +538,7 @@ fn google_and_openai_payload_serialization_and_response_decoding() {
   assert_eq!(parsed.png_bytes, png);
   assert_eq!(parsed.provider_request_id.as_deref(), Some("resp-123"));
 
-  // OpenAI generation & edit payloads + response parsing.
+  // OpenAI generation (JSON) & edit (multipart/form-data) payloads + response parsing.
   let oai_req = FrozenProviderRequest {
     provider: "openai".into(),
     endpoint: openai::endpoint_for_request(true),
@@ -558,7 +558,18 @@ fn google_and_openai_payload_serialization_and_response_decoding() {
   let oai_body = openai::build_request_payload(&oai_req);
   assert_eq!(oai_body["model"], json!("gpt-image-1"));
   assert_eq!(oai_body["background"], json!("transparent"));
-  assert_eq!(oai_body["image"].as_array().unwrap().len(), 1);
+  assert_eq!(oai_body["output_format"], json!("png"));
+  let multipart = openai::build_edits_multipart_payload(&oai_req, "bound123");
+  let mp_str = String::from_utf8_lossy(&multipart);
+  assert!(mp_str.contains("name=\"model\"\r\n\r\ngpt-image-1"));
+  assert!(mp_str.contains("name=\"image\"; filename=\"input_0.png\"\r\nContent-Type: image/png"));
+  assert!(multipart.windows(png.len()).any(|w| w == png.as_slice()));
+  let mut dalle_req = oai_req.clone();
+  dalle_req.model = "dall-e-3".into();
+  assert_eq!(
+    openai::build_request_payload(&dalle_req)["response_format"],
+    json!("b64_json")
+  );
   let oai_resp = json!({ "created": 1730000000, "data": [{ "b64_json": b64 }] });
   let oai_parsed = openai::parse_response_payload(oai_resp.to_string().as_bytes()).unwrap();
   assert_eq!(oai_parsed.png_bytes, png);
@@ -700,6 +711,10 @@ impl LoaderNode for MultiFileLoader {
       inputs: vec![],
       outputs: vec![SocketSpec::required("text", ValueType::Text)],
     }
+  }
+
+  fn allow_multiple_files(&self) -> bool {
+    true
   }
 
   fn load(&self, ctx: &LoaderContext<'_>) -> artflow::Result<(NodeOutput, String)> {
@@ -1223,4 +1238,103 @@ fn viewer_notifies_on_external_saves_and_tracks_new_sources() {
     .append_event("run_finished", "emblem", None, None, json!({}))
     .unwrap();
   wait("artflow");
+}
+
+#[test]
+fn static_routes_reject_windows_drive_paths_and_unknown_params_or_export_escapes_fail() {
+  let tmp = TempDir::new().unwrap();
+  let manifest = write_fixture_project(tmp.path());
+  let reg = artflow::default_registry();
+  let store = Store::open_at(tmp.path().join("store")).unwrap();
+  let dist = tmp.path().join("web_dist");
+  fs::create_dir_all(&dist).unwrap();
+  fs::write(dist.join("index.html"), "<html><head></head><body>ok</body></html>").unwrap();
+  fs::write(dist.join("data.bin"), b"raw-bytes").unwrap();
+
+  let app = artflow::viewer::build_router(manifest.clone(), Arc::new(artflow::default_registry()), store.clone(), dist);
+  let rt = tokio::runtime::Runtime::new().unwrap();
+  rt.block_on(async move {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let agent = ureq::Agent::config_builder()
+      .http_status_as_error(false)
+      .build()
+      .new_agent();
+
+    for bad_path in ["/C:/Windows/win.ini", "/C:foo", "/../secret.key"] {
+      let resp = agent.get(&format!("http://{addr}{bad_path}")).call().unwrap();
+      assert_eq!(resp.status().as_u16(), 400, "path {bad_path} must be rejected");
+    }
+    let bin = agent.get(&format!("http://{addr}/data.bin")).call().unwrap();
+    assert_eq!(bin.status().as_u16(), 200);
+    assert_eq!(
+      bin.headers().get("content-type").and_then(|v| v.to_str().ok()),
+      Some("application/octet-stream")
+    );
+    assert_eq!(
+      bin.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+      Some("nosniff")
+    );
+    server.abort();
+  });
+
+  // Pure plan_target must not write blobs into an empty store.
+  let proj = load_project(&manifest, &reg).unwrap();
+  let dry_store = Store::open_at(tmp.path().join("dry_store")).unwrap();
+  let _ = plan_target(&proj, &reg, &dry_store, "emblem:preview").unwrap();
+  let blobs_dir = tmp.path().join("dry_store/blobs/sha256");
+  assert_eq!(fs::read_dir(&blobs_dir).unwrap().count(), 0);
+
+  // Prune must preserve blobs referenced by retained run records.
+  let (run, _) = build_target(&proj, &reg, &store, "emblem:preview", &BuildOptions::default()).unwrap();
+  let thumb_sha = run.nodes["thumb"].preview_png_sha256.clone().unwrap();
+  store.prune_local_cache(&std::collections::BTreeSet::new()).unwrap();
+  assert!(store.get_blob(&thumb_sha).is_ok());
+
+  // Unknown node param must fail at load time (catches misspelled validation keys).
+  let bad_pipe = tmp.path().join("emblem/bad_param.yml");
+  fs::write(
+    &bad_pipe,
+    r#"format: 1
+id: bad
+nodes:
+  src:
+    uses: core.load_png@1
+    with: { file: crest.png }
+  val:
+    uses: image.validate@1
+    in: { image: src.rgba }
+    with: { min_coverage: 0.1 }
+targets:
+  t: val.rgba
+"#,
+  )
+  .unwrap();
+  let err = artflow::graph::load_and_validate_pipeline(
+    &bad_pipe,
+    &proj.repo_root,
+    &proj.source_roots,
+    &reg,
+  )
+  .unwrap_err();
+  assert!(err.to_string().contains("Unknown parameter `min_coverage`"), "{err}");
+
+  // Export destination escaping owned_dirs must fail at project load time.
+  let bad_manifest = tmp.path().join("artflow_bad_export.yml");
+  fs::write(
+    &bad_manifest,
+    r#"format: 1
+project_id: bad-exp
+source_roots: [.]
+owned_dirs: [assets/out]
+pipelines:
+  emblem: emblem/pipeline.yml
+exports:
+  ../escaped.png:
+    target: emblem:thumb
+"#,
+  )
+  .unwrap();
+  assert!(load_project(&bad_manifest, &reg).is_err());
 }

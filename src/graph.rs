@@ -157,6 +157,38 @@ impl<'a> NodeContext<'a> {
     }
   }
 
+  pub fn param_opt_u32(&self, name: &str) -> Result<Option<u32>> {
+    match self.params.get(name) {
+      None => Ok(None),
+      Some(v) => v
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .map(Some)
+        .ok_or_else(|| {
+          ArtflowError::Other(format!(
+            "Node `{}` param `{name}` must be a non-negative integer",
+            self.node_id
+          ))
+        }),
+    }
+  }
+
+  pub fn param_opt_f64(&self, name: &str) -> Result<Option<f64>> {
+    match self.params.get(name) {
+      None => Ok(None),
+      Some(v) => v
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .map(Some)
+        .ok_or_else(|| {
+          ArtflowError::Other(format!(
+            "Node `{}` param `{name}` must be a finite number",
+            self.node_id
+          ))
+        }),
+    }
+  }
+
   pub fn param_bool(&self, name: &str, default: bool) -> Result<bool> {
     match self.params.get(name) {
       None => Ok(default),
@@ -182,6 +214,11 @@ pub trait LocalNode: Send + Sync {
   /// Cheap pure nodes can opt into live preview evaluation in the viewer before a full run.
   fn live_preview(&self) -> bool {
     false
+  }
+
+  /// Optional allowlist of `with:` parameter keys validated at pipeline load time.
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    None
   }
 
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput>;
@@ -222,6 +259,17 @@ impl<'a> LoaderContext<'a> {
 /// hashes the selected content (e.g. a single YAML key or full file bytes) for fine-grained caching.
 pub trait LoaderNode: Send + Sync {
   fn descriptor(&self) -> NodeDescriptor;
+
+  /// Whether this loader accepts more than one file via `with.files`.
+  fn allow_multiple_files(&self) -> bool {
+    false
+  }
+
+  /// Optional allowlist of `with:` parameter keys validated at pipeline load time.
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    None
+  }
+
   fn load(&self, ctx: &LoaderContext<'_>) -> Result<(NodeOutput, String)>;
 }
 
@@ -361,6 +409,19 @@ impl NodeRegistry {
 
   pub fn provider_node(&self, type_id: &str) -> Option<&Arc<dyn ProviderNode>> {
     self.provider_nodes.get(type_id)
+  }
+
+  pub fn known_params(&self, type_id: &str) -> Option<&'static [&'static str]> {
+    if let Some(n) = self.local_nodes.get(type_id) {
+      return n.known_params();
+    }
+    if let Some(n) = self.loader_nodes.get(type_id) {
+      return n.known_params();
+    }
+    if let Some(n) = self.provider_nodes.get(type_id) {
+      return n.known_params();
+    }
+    None
   }
 
   pub fn ui_bundles(&self) -> Vec<&NodeUiBundle> {
@@ -776,6 +837,41 @@ pub fn load_project(manifest_path: &Path, registry: &NodeRegistry) -> Result<Loa
     }
   }
 
+  let owned_roots: Vec<PathBuf> = manifest
+    .owned_dirs
+    .iter()
+    .map(|d| normalize_lexical(&manifest_dir.join(d)))
+    .collect();
+  let repo_lexical = normalize_lexical(&repo_root);
+  for dest_rel in manifest.exports.keys() {
+    let dest_path = Path::new(dest_rel);
+    if dest_path.is_absolute()
+      || dest_path
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+      return Err(ArtflowError::PathEscape {
+        path: dest_path.to_path_buf(),
+      });
+    }
+    let resolved_dest = normalize_lexical(&manifest_dir.join(dest_path));
+    if !owned_roots.is_empty() {
+      if !owned_roots.iter().any(|root| resolved_dest.starts_with(root)) {
+        return Err(ArtflowError::Verification(format!(
+          "Export destination `{dest_rel}` must be inside one of `owned_dirs`"
+        )));
+      }
+    } else if !resolved_dest.starts_with(&repo_lexical)
+      && !source_roots
+        .iter()
+        .any(|r| resolved_dest.starts_with(normalize_lexical(r)))
+    {
+      return Err(ArtflowError::PathEscape {
+        path: resolved_dest,
+      });
+    }
+  }
+
   let mut pipelines = BTreeMap::new();
   for (name, rel_path) in &manifest.pipelines {
     let pipe_path = manifest_dir.join(rel_path);
@@ -855,6 +951,23 @@ pub fn load_and_validate_pipeline(
         message: format!("Unknown node type `{}`", spec.uses),
       })?;
 
+    if let Some(allowed) = registry.known_params(&spec.uses) {
+      for key in spec.with.keys() {
+        if !allowed.contains(&key.as_str()) {
+          return Err(ArtflowError::Validation {
+            path: canon_path.clone(),
+            node: node_id.clone(),
+            socket: key.clone(),
+            message: format!(
+              "Unknown parameter `{key}` for `{}` (allowed: {})",
+              spec.uses,
+              allowed.join(", ")
+            ),
+          });
+        }
+      }
+    }
+
     let mut resolved_file = None;
     let mut resolved_files = Vec::new();
     let mut display_file = None;
@@ -883,6 +996,21 @@ pub fn load_and_validate_pipeline(
           node: node_id.clone(),
           socket: "file".into(),
           message: "Loader node requires string param `file` or string list `files`".into(),
+        });
+      }
+      let allows_multi = registry
+        .loader_node(&spec.uses)
+        .is_some_and(|l| l.allow_multiple_files());
+      if !allows_multi && declared_rels.len() > 1 {
+        return Err(ArtflowError::Validation {
+          path: canon_path.clone(),
+          node: node_id.clone(),
+          socket: "files".into(),
+          message: format!(
+            "Loader `{}` accepts only a single input file (got {})",
+            spec.uses,
+            declared_rels.len()
+          ),
         });
       }
       for rel in &declared_rels {

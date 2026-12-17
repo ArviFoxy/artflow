@@ -700,6 +700,18 @@ impl Store {
         keep.insert(h);
       }
     }
+    for run in self.list_runs(None)? {
+      for node in run.nodes.values() {
+        if let Some(h) = &node.preview_png_sha256 {
+          keep.insert(h.clone());
+        }
+        let mut blobs = Vec::new();
+        for meta in node.outputs.values() {
+          meta.referenced_blobs(&mut blobs);
+        }
+        keep.extend(blobs);
+      }
+    }
 
     let work_dir = self.root.join("work");
     let mut removed = 0usize;

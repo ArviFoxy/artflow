@@ -98,7 +98,7 @@ export class SourceEditor extends LitElement {
     const host = this.querySelector<HTMLElement>('.yaml-editor');
     if (!host) return;
 
-    const mountKey = `${this.pipelineId}::${this.node.id}::${draft.version}`;
+    const mountKey = `${this.pipelineId}::${this.node.id}`;
     if (!this.editor || this.editorMountKey !== mountKey || !host.contains(this.editor.dom)) {
       this.destroyCodeMirror();
       this.editorMountKey = mountKey;
@@ -185,7 +185,7 @@ export class SourceEditor extends LitElement {
         swatches: this.swatches,
         mode: this.mode,
       };
-      const key = `${this.pipelineId}::${this.node.id}::${this.mode}::${draft.version}`;
+      const key = `${this.pipelineId}::${this.node.id}::${this.mode}`;
       if (this.customEditor?.key === key) {
         editorContrib.updateEditor?.(this.customEditor.el, ctx);
         customEl = this.customEditor.el;

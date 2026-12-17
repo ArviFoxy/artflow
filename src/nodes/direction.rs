@@ -40,6 +40,10 @@ impl LocalNode for Direction3 {
     true
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["azimuth", "elevation"])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let direction = unit_direction(
       ctx.param_f64("azimuth", 0.0)?,
@@ -72,6 +76,10 @@ impl LocalNode for ScalarNode {
 
   fn live_preview(&self) -> bool {
     true
+  }
+
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["value", "min", "max", "step", "unit"])
   }
 
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {

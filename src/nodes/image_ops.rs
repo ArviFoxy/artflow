@@ -85,6 +85,10 @@ impl LocalNode for ImageResizeNode {
     }
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["width", "height", "filter"])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let img = ctx.input("image")?.as_image()?;
     let width = ctx.param_u32("width", img.width)?;
@@ -283,6 +287,25 @@ impl LocalNode for ImageGridNode {
     }
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&[
+      "cols",
+      "row_labels",
+      "col_labels",
+      "corner_label",
+      "header_title",
+      "widths",
+      "filter",
+      "background",
+      "padding",
+      "cell_width",
+      "cell_height",
+      "text_color",
+      "sub_color",
+      "divider_color",
+    ])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let items = ctx.input("images")?.as_list()?;
     let row_labels = string_list_param(ctx, "row_labels");
@@ -329,8 +352,12 @@ impl LocalNode for ImageGridNode {
     } else {
       let cols = if !col_labels.is_empty() {
         col_labels.len()
+      } else if let Some(explicit_cols) = ctx.param_opt_u32("cols")? {
+        explicit_cols.max(1) as usize
+      } else if !row_labels.is_empty() {
+        items.len().div_ceil(row_labels.len()).max(1)
       } else {
-        ctx.param_u32("cols", items.len().max(1) as u32)? as usize
+        items.len().max(1)
       };
       let rows = if !row_labels.is_empty() {
         row_labels.len()
@@ -437,7 +464,7 @@ impl LocalNode for ImageGridNode {
       Some(hex) => parse_hex_rgb(hex)?,
       None => default_text,
     };
-    let sub_color = match ctx.param("text_color").and_then(serde_json::Value::as_str) {
+    let sub_color = match ctx.param("sub_color").and_then(serde_json::Value::as_str) {
       Some(hex) => parse_hex_rgb(hex)?,
       None => default_sub,
     };
@@ -472,7 +499,11 @@ impl LocalNode for ImageGridNode {
     for r in 0..rows {
       let y0 = header_h + r as u32 * cell_h;
       if has_header || r > 0 {
-        draw_hline(&mut rgba, sheet_w, sheet_h, 20, sheet_w - 20, y0, divider_color);
+        let x0 = 20u32.min(sheet_w);
+        let x1 = sheet_w.saturating_sub(20);
+        if x1 > x0 {
+          draw_hline(&mut rgba, sheet_w, sheet_h, x0, x1, y0, divider_color);
+        }
       }
       if let Some(label) = row_labels.get(r) {
         draw_text(
@@ -683,6 +714,10 @@ impl LocalNode for ImageDiffNode {
     }
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&[])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let a = ctx.input("a")?.as_image()?;
     let b = ctx.input("b")?.as_image()?;
@@ -735,6 +770,10 @@ impl LocalNode for ImageTrimPadNode {
       inputs: vec![SocketSpec::required("image", ValueType::Image)],
       outputs: vec![SocketSpec::required("rgba", ValueType::Image)],
     }
+  }
+
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["alpha_threshold", "margin", "width", "height", "fit", "anchor"])
   }
 
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
@@ -856,6 +895,10 @@ impl LocalNode for ImageCompositeNode {
     }
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["blend", "offset_x", "offset_y", "opacity"])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let bg = ctx.input("background")?.as_image()?;
     let fg = ctx.input("foreground")?.as_image()?;
@@ -867,6 +910,11 @@ impl LocalNode for ImageCompositeNode {
       .param("blend")
       .and_then(serde_json::Value::as_str)
       .unwrap_or("over");
+    if !matches!(blend, "over" | "multiply" | "add" | "screen") {
+      return Err(ArtflowError::Other(format!(
+        "Unknown blend mode `{blend}` (expected over, multiply, add, screen)"
+      )));
+    }
     let ox = ctx
       .param("offset_x")
       .and_then(serde_json::Value::as_i64)
@@ -959,6 +1007,10 @@ impl LocalNode for ImageAlphaBleedNode {
     }
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&["iterations", "alpha_threshold"])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let img = ctx.input("image")?.as_image()?;
     let iterations = ctx.param_u32("iterations", 8)?;
@@ -967,7 +1019,18 @@ impl LocalNode for ImageAlphaBleedNode {
     let h = img.height as usize;
 
     let mut rgba = img.rgba.clone();
+    // Seed dilation from opaque pixels above `threshold`, while NEVER modifying RGB of
+    // visible semi-transparent edge pixels (`alpha > 0`).
     let mut filled: Vec<bool> = (0..w * h).map(|i| rgba[i * 4 + 3] > threshold).collect();
+    let (mut edge_r, mut edge_g, mut edge_b, mut edge_n) = (0u64, 0u64, 0u64, 0u64);
+    for i in 0..w * h {
+      if filled[i] {
+        edge_r += rgba[i * 4] as u64;
+        edge_g += rgba[i * 4 + 1] as u64;
+        edge_b += rgba[i * 4 + 2] as u64;
+        edge_n += 1;
+      }
+    }
 
     for _ in 0..iterations {
       let mut next_rgba = rgba.clone();
@@ -976,7 +1039,7 @@ impl LocalNode for ImageAlphaBleedNode {
       for y in 0..h {
         for x in 0..w {
           let idx = y * w + x;
-          if filled[idx] {
+          if filled[idx] || rgba[idx * 4 + 3] > 0 {
             continue;
           }
           let (mut sr, mut sg, mut sb, mut count) = (0u32, 0u32, 0u32, 0u32);
@@ -1018,6 +1081,19 @@ impl LocalNode for ImageAlphaBleedNode {
       }
     }
 
+    if edge_n > 0 {
+      let avg_r = ((edge_r + edge_n / 2) / edge_n) as u8;
+      let avg_g = ((edge_g + edge_n / 2) / edge_n) as u8;
+      let avg_b = ((edge_b + edge_n / 2) / edge_n) as u8;
+      for i in 0..w * h {
+        if !filled[i] && rgba[i * 4 + 3] == 0 {
+          rgba[i * 4] = avg_r;
+          rgba[i * 4 + 1] = avg_g;
+          rgba[i * 4 + 2] = avg_b;
+        }
+      }
+    }
+
     let out = ImageData::new(img.width, img.height, img.color_space, img.alpha, rgba)?;
     Ok(
       NodeOutput::single("rgba", Value::Image(out))
@@ -1041,6 +1117,19 @@ impl LocalNode for ImageValidateNode {
     }
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&[
+      "width",
+      "height",
+      "min_width",
+      "min_height",
+      "min_margin",
+      "min_alpha_coverage",
+      "max_alpha_coverage",
+      "fail_on_error",
+    ])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let img = ctx.input("image")?.as_image()?;
     let fail_on_error = ctx.param_bool("fail_on_error", true)?;
@@ -1058,49 +1147,47 @@ impl LocalNode for ImageValidateNode {
     };
 
     let mut failures: Vec<(String, String)> = Vec::new();
-    if let Some(w) = ctx.param("width").and_then(serde_json::Value::as_u64)
-      && img.width as u64 != w
+    if let Some(w) = ctx.param_opt_u32("width")?
+      && img.width != w
     {
       failures.push((
         "WIDTH_MISMATCH".into(),
         format!("Expected width {w}, got {}", img.width),
       ));
     }
-    if let Some(h) = ctx.param("height").and_then(serde_json::Value::as_u64)
-      && img.height as u64 != h
+    if let Some(h) = ctx.param_opt_u32("height")?
+      && img.height != h
     {
       failures.push((
         "HEIGHT_MISMATCH".into(),
         format!("Expected height {h}, got {}", img.height),
       ));
     }
-    if let Some(mw) = ctx.param("min_width").and_then(serde_json::Value::as_u64)
-      && (img.width as u64) < mw
+    if let Some(mw) = ctx.param_opt_u32("min_width")?
+      && img.width < mw
     {
       failures.push((
         "MIN_WIDTH".into(),
         format!("Width {} is below min_width {mw}", img.width),
       ));
     }
-    if let Some(mh) = ctx.param("min_height").and_then(serde_json::Value::as_u64)
-      && (img.height as u64) < mh
+    if let Some(mh) = ctx.param_opt_u32("min_height")?
+      && img.height < mh
     {
       failures.push((
         "MIN_HEIGHT".into(),
         format!("Height {} is below min_height {mh}", img.height),
       ));
     }
-    if let Some(mm) = ctx.param("min_margin").and_then(serde_json::Value::as_u64)
-      && (bounds.is_none() || (min_margin_actual as u64) < mm)
+    if let Some(mm) = ctx.param_opt_u32("min_margin")?
+      && (bounds.is_none() || min_margin_actual < mm)
     {
       failures.push((
         "MARGIN_TOO_SMALL".into(),
         format!("Transparent border margin {min_margin_actual}px is below min_margin {mm}px"),
       ));
     }
-    if let Some(min_cov) = ctx
-      .param("min_alpha_coverage")
-      .and_then(serde_json::Value::as_f64)
+    if let Some(min_cov) = ctx.param_opt_f64("min_alpha_coverage")?
       && cov < min_cov
     {
       failures.push((
@@ -1108,9 +1195,7 @@ impl LocalNode for ImageValidateNode {
         format!("Alpha coverage {cov:.4} is below {min_cov:.4}"),
       ));
     }
-    if let Some(max_cov) = ctx
-      .param("max_alpha_coverage")
-      .and_then(serde_json::Value::as_f64)
+    if let Some(max_cov) = ctx.param_opt_f64("max_alpha_coverage")?
       && cov > max_cov
     {
       failures.push((
@@ -1215,6 +1300,18 @@ impl LocalNode for ImageColorAdjustNode {
     }
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&[
+      "hue_shift",
+      "saturation",
+      "lightness",
+      "contrast",
+      "tint",
+      "tint_strength",
+      "opacity",
+    ])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let img = ctx.input("image")?.as_image()?;
     let hue_shift = ctx.param_f64("hue_shift", 0.0)? as f32;
@@ -1263,7 +1360,12 @@ impl LocalNode for ImageColorAdjustNode {
       px[3] = (px[3] as f32 * opacity + 0.5).clamp(0.0, 255.0) as u8;
     }
 
-    let out = ImageData::new(img.width, img.height, img.color_space, img.alpha, rgba)?;
+    let out_alpha = if opacity < 1.0 {
+      AlphaMode::Straight
+    } else {
+      img.alpha
+    };
+    let out = ImageData::new(img.width, img.height, img.color_space, out_alpha, rgba)?;
     Ok(NodeOutput::single("rgba", Value::Image(out)))
   }
 }
@@ -1307,6 +1409,25 @@ impl LocalNode for ImageChannelPackNode {
     }
   }
 
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    Some(&[
+      "width",
+      "height",
+      "r_source",
+      "g_source",
+      "b_source",
+      "a_source",
+      "r_fill",
+      "g_fill",
+      "b_fill",
+      "a_fill",
+      "r_invert",
+      "g_invert",
+      "b_invert",
+      "a_invert",
+    ])
+  }
+
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
     let slots = ["r", "g", "b", "a"];
     let mut imgs: [Option<&ImageData>; 4] = [None; 4];
@@ -1346,13 +1467,20 @@ impl LocalNode for ImageChannelPackNode {
         .param(&format!("{name}_source"))
         .and_then(serde_json::Value::as_str)
       {
+        if !matches!(s, "r" | "g" | "b" | "a" | "luma") {
+          return Err(ArtflowError::Other(format!(
+            "Unknown channel source `{s}` for `{name}_source` (expected r, g, b, a, luma)"
+          )));
+        }
         sources[i] = s;
       }
       fills[i] = ctx.param_u32(&format!("{name}_fill"), defaults[i])?.min(255) as u8;
       inverts[i] = ctx.param_bool(&format!("{name}_invert"), false)?;
     }
 
-    let pixels = (w * h) as usize;
+    let pixels = (w as usize)
+      .checked_mul(h as usize)
+      .ok_or_else(|| ArtflowError::Other("image.channel_pack@1 dimensions overflow".into()))?;
     let mut rgba = vec![0u8; pixels * 4];
     for idx in 0..pixels {
       for ch in 0..4 {

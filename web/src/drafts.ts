@@ -25,6 +25,8 @@ export interface NodeDraftState {
   message: string;
   dirty: boolean;
   version: number;
+  editSeq: number;
+  loadSeq: number;
 }
 
 export function draftKey(pipelineId: string, nodeId: string): string {
@@ -38,8 +40,7 @@ export function isHexColor(value: unknown): value is string {
 export function isNodeEditable(node: ResolvedNode): boolean {
   if (node.execution_class === 'loader') {
     const out = node.outputs[0]?.value_type;
-    if (out === 'text' || out === 'params') return true;
-    return typeof out === 'object' && out !== null && 'struct' in out && (out as { struct?: string }).struct === 'yaml';
+    return out === 'text' || out === 'params';
   }
   return Object.keys(node.params).length > 0;
 }
@@ -163,17 +164,24 @@ export class NodeDraftStore {
       message: '',
       dirty: false,
       version: 0,
+      editSeq: 0,
+      loadSeq: 0,
     };
+    const reqEditSeq = state.editSeq;
+    const reqLoadSeq = ++state.loadSeq;
     state.loading = true;
     state.message = '';
     this.drafts.set(key, state);
     this.emit();
 
-    const task = this.transport
+    let task!: Promise<NodeDraftState>;
+    task = this.transport
       .read(endpoint)
       .then((src) => {
-        // Never overwrite an active user draft if the user started typing while loading.
-        if (state.dirty && !force) return state;
+        // Drop stale responses and never clobber edits typed while this request was in flight.
+        if (reqLoadSeq !== state.loadSeq || reqEditSeq !== state.editSeq || state.dirty) {
+          return state;
+        }
         state.source = src;
         state.isColor = !src.text && isHexColor(src.value);
         state.value = src.value;
@@ -190,13 +198,17 @@ export class NodeDraftStore {
         return state;
       })
       .catch((err) => {
-        state.loading = false;
-        state.message = String(err);
-        this.emit();
+        if (reqLoadSeq === state.loadSeq) {
+          state.loading = false;
+          state.message = String(err);
+          this.emit();
+        }
         return state;
       })
       .finally(() => {
-        this.inflight.delete(key);
+        if (this.inflight.get(key) === task) {
+          this.inflight.delete(key);
+        }
       });
 
     this.inflight.set(key, task);
@@ -218,6 +230,7 @@ export class NodeDraftStore {
   setText(pipelineId: string, nodeId: string, nextText: string) {
     const state = this.get(pipelineId, nodeId);
     if (!state || !state.source || state.saving) return;
+    state.editSeq++;
     state.draftText = nextText;
     state.value = nextText;
     state.error = '';
@@ -229,6 +242,7 @@ export class NodeDraftStore {
   setColor(pipelineId: string, nodeId: string, rawHex: string | null) {
     const state = this.get(pipelineId, nodeId);
     if (!state || !state.source || state.saving) return;
+    state.editSeq++;
     if (!rawHex) {
       state.error = 'Enter a six-digit hex color';
       this.recomputeDirty(state);
@@ -254,6 +268,7 @@ export class NodeDraftStore {
   setStructuredValue(pipelineId: string, nodeId: string, nextValue: unknown, error = '') {
     const state = this.get(pipelineId, nodeId);
     if (!state || !state.source || state.saving) return;
+    state.editSeq++;
     state.value = nextValue;
     state.draftText = state.isColor || state.source.text ? String(nextValue) : stringify(nextValue);
     state.error = error;
@@ -265,6 +280,7 @@ export class NodeDraftStore {
   setYamlText(pipelineId: string, nodeId: string, rawYaml: string) {
     const state = this.get(pipelineId, nodeId);
     if (!state || !state.source || state.saving) return;
+    state.editSeq++;
     state.draftText = rawYaml;
     state.message = '';
     try {
@@ -300,6 +316,7 @@ export class NodeDraftStore {
     }
     state.error = '';
     state.message = '';
+    state.editSeq++;
     state.version++;
     this.recomputeDirty(state);
     this.emit();

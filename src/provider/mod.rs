@@ -133,6 +133,11 @@ pub trait ProviderNode: Send + Sync {
     None
   }
 
+  /// Optional allowlist of `with:` parameter keys validated at pipeline load time.
+  fn known_params(&self) -> Option<&'static [&'static str]> {
+    None
+  }
+
   /// Human-readable pricing note displayed in preparation/confirmation prompts.
   fn price_note(&self) -> String {
     "Estimate unavailable offline; billed per provider API pricing".into()
@@ -251,7 +256,7 @@ pub struct GenerateOptions {
 /// Executes at most one prepared paid generation through `dispatch_fn`.
 /// Writes durable `Dispatched` intent BEFORE sending, archives raw bytes even on validation error,
 /// redacts any supplied secret from errors, and records timeouts/crashes as `AttemptOutcome::Unknown`.
-pub fn dispatch_prepared_with<F>(
+pub(crate) fn dispatch_prepared_with<F>(
   project: &LoadedProject,
   store: &Store,
   frozen: &FrozenProviderRequest,
@@ -293,8 +298,10 @@ where
 
   let open_preps = store.list_open_preps(None)?;
   let Some(preview_prep) = open_preps.iter().find(|p| p.prep_id == opts.prep_id) else {
-    let _ = store.consume_prep(&opts.prep_id)?;
-    unreachable!();
+    return Err(ArtflowError::PaidBlocked(format!(
+      "Preparation `{}` does not exist or was already consumed",
+      opts.prep_id
+    )));
   };
   if preview_prep.project_id != project.manifest.project_id {
     return Err(ArtflowError::PaidBlocked(
@@ -424,25 +431,4 @@ where
   );
 
   Ok(attempt)
-}
-
-pub fn dispatch_prepared_request(
-  project: &LoadedProject,
-  store: &Store,
-  frozen: &FrozenProviderRequest,
-  provenance: crate::store::GitProvenance,
-  run_id: &str,
-  opts: &GenerateOptions,
-  adapter: &dyn ProviderAdapter,
-) -> Result<AttemptRecord> {
-  dispatch_prepared_with(
-    project,
-    store,
-    frozen,
-    provenance,
-    run_id,
-    opts,
-    None,
-    |req| adapter.dispatch(req),
-  )
 }
