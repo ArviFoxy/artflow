@@ -1,0 +1,95 @@
+format: 1
+id: emblem
+groups:
+  palette:
+    title: "Palette"
+    color: "#60a5fa"
+    order: 0
+  variants:
+    title: "Variants"
+    color: "#34d399"
+    order: 1
+nodes:
+  source_badge:
+    title: "Base Badge"
+    uses: core.load_png@1
+    with: { file: badge.png }
+  backdrop_color:
+    title: "Backdrop"
+    group: palette
+    uses: core.load_yaml@1
+    with: { file: palette.yml, key: backdrop }
+  primary_color:
+    title: "Primary"
+    group: palette
+    uses: core.load_yaml@1
+    with: { file: palette.yml, key: primary }
+  accent_color:
+    title: "Accent"
+    group: palette
+    uses: core.load_yaml@1
+    with: { file: palette.yml, key: accent }
+  blended_color:
+    title: "OKLCH Blend"
+    group: palette
+    uses: color.mix@1
+    in:
+      a: primary_color.params
+      b: accent_color.params
+    with: { factor: 0.45, lightness_delta: 0.04 }
+  prompt_template:
+    title: "Prompt Template"
+    uses: core.load_text@1
+    with: { file: template.txt }
+  composed_prompt:
+    title: "Composed Prompt"
+    uses: text.format@1
+    in:
+      template: prompt_template.text
+      primary: primary_color.params
+      accent: accent_color.params
+      backdrop: backdrop_color.params
+  trimmed:
+    title: "Trim & Pad"
+    group: variants
+    uses: image.trim_pad@1
+    in: { image: source_badge.rgba }
+    with: { margin: 4, width: 64, height: 64 }
+  bled:
+    title: "Alpha Bleed"
+    group: variants
+    hidden: true
+    uses: image.alpha_bleed@1
+    in: { image: trimmed.rgba }
+    with: { iterations: 4 }
+  warm_variant:
+    title: "Warm Variant"
+    group: variants
+    uses: image.color_adjust@1
+    in: { image: bled.rgba }
+    with: { hue_shift: 24.0, saturation: 1.15, brightness: 1.05 }
+  validated_base:
+    title: "Validate Base"
+    group: variants
+    hidden: true
+    uses: image.validate@1
+    in: { image: bled.rgba }
+    with: { min_margin: 2, min_coverage: 0.05, max_coverage: 0.95 }
+  sheet:
+    title: "Emblem Contact Sheet"
+    uses: image.grid@1
+    in:
+      background: backdrop_color.params
+      images:
+        - validated_base.rgba
+        - warm_variant.rgba
+    with:
+      corner_label: "VARIANT"
+      row_labels: ["BASE", "WARM"]
+      widths: [64, 32, 16]
+      filter: lanczos3
+targets:
+  sheet: sheet.rgba
+  base: validated_base.rgba
+  warm: warm_variant.rgba
+  prompt: composed_prompt.text

@@ -1,0 +1,9 @@
+format: 1
+project_id: emblem-demo
+default_target: emblem:sheet
+source_roots:
+  - .
+owned_dirs: []
+pipelines:
+  emblem: emblem/pipeline.yml
+exports: {}

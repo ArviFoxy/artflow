@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Rust tests (lib, bin, integration, examples)
+        run: cargo test --all-targets
+
+      - name: Web UI tests and build
+        run: |
+          npm --prefix web ci
+          npm --prefix web test
+          npm --prefix web run build
+
+      - name: Offline example pipeline check and build
+        run: |
+          cargo run --bin artflow -- --manifest examples/emblem/artflow.yml check
+          cargo run --bin artflow -- --manifest examples/emblem/artflow.yml build emblem:sheet
