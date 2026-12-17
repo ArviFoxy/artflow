@@ -1,9 +1,9 @@
 use crate::error::{ArtflowError, Result};
 use crate::graph::{Diagnostic, ResolvedPipeline};
 use crate::value::{
-  ColorSpace, ImageData, StoredValueMeta, Value, sha256_hex,
+  AssetData, ColorSpace, ImageData, StoredValueMeta, Value, canonical_json_bytes, sha256_hex,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -280,11 +280,22 @@ impl Store {
           bytes: bytes.len(),
         })
       }
-      Value::Bytes(b) => {
-        let digest = self.put_blob(b)?;
-        Ok(StoredValueMeta::Bytes {
+      Value::Params(json) => {
+        // Canonical JSON bytes keep content addresses deterministic across runs.
+        let _ = canonical_json_bytes(json)?;
+        let json_bytes = serde_json::to_vec(json)
+          .map_err(|e| ArtflowError::Other(format!("Serialize params json: {e}")))?;
+        let json_sha256 = self.put_blob(&json_bytes)?;
+        Ok(StoredValueMeta::Params { json_sha256 })
+      }
+      Value::Asset(asset) => {
+        let digest = self.put_blob(&asset.bytes)?;
+        Ok(StoredValueMeta::Asset {
           blob_sha256: digest,
-          bytes: b.len(),
+          bytes: asset.bytes.len(),
+          media_type: asset.media_type.clone(),
+          extension: asset.extension.clone(),
+          metadata: asset.metadata.clone(),
         })
       }
       Value::Image(img) => {
@@ -336,7 +347,24 @@ impl Store {
           .map_err(|e| ArtflowError::Other(format!("Invalid UTF-8 in text blob: {e}")))?;
         Ok(Value::Text(s))
       }
-      StoredValueMeta::Bytes { blob_sha256, .. } => Ok(Value::Bytes(self.get_blob(blob_sha256)?)),
+      StoredValueMeta::Params { json_sha256 } => {
+        let json_bytes = self.get_blob(json_sha256)?;
+        let json: serde_json::Value = serde_json::from_slice(&json_bytes)
+          .map_err(|e| ArtflowError::Other(format!("Deserialize params json blob: {e}")))?;
+        Ok(Value::Params(json))
+      }
+      StoredValueMeta::Asset {
+        blob_sha256,
+        media_type,
+        extension,
+        metadata,
+        ..
+      } => Ok(Value::Asset(AssetData {
+        media_type: media_type.clone(),
+        extension: extension.clone(),
+        bytes: self.get_blob(blob_sha256)?,
+        metadata: metadata.clone(),
+      })),
       StoredValueMeta::Image {
         png_sha256,
         color_space,
@@ -387,7 +415,6 @@ impl Store {
       Ok(e) => e,
       Err(_) => return Ok(None),
     };
-    // Verify all referenced blobs still exist on disk before declaring a cache hit.
     let mut blobs = Vec::new();
     for meta in entry.outputs.values() {
       meta.referenced_blobs(&mut blobs);
@@ -568,15 +595,34 @@ impl Store {
     )
   }
 
+  /// Counts attempts dispatched within the last `within_minutes` directly from
+  /// attempt filename timestamps (`{ts}-{id}.json`), so cross-worktree binaries
+  /// with newer or older schema fields can never silently undercount the cap.
   pub fn recent_attempt_count(&self, within_minutes: i64) -> Result<usize> {
     let cutoff = Utc::now() - chrono::Duration::minutes(within_minutes);
-    Ok(
-      self
-        .list_attempts(None)?
-        .into_iter()
-        .filter(|a| a.dispatched_at >= cutoff)
-        .count(),
-    )
+    let dir = self.root.join("attempts");
+    let mut count = 0usize;
+    for entry in fs::read_dir(&dir).map_err(|e| ArtflowError::io(&dir, e))? {
+      let Ok(entry) = entry else { continue };
+      let path = entry.path();
+      if !path.is_file() || !path.extension().is_some_and(|ext| ext == "json") {
+        continue;
+      }
+      let ts = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(parse_attempt_filename_ts)
+        .or_else(|| {
+          fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<AttemptRecord>(&raw).ok())
+            .map(|a| a.dispatched_at)
+        });
+      if ts.is_some_and(|t| t >= cutoff) {
+        count += 1;
+      }
+    }
+    Ok(count)
   }
 
   pub fn append_event(
@@ -655,7 +701,6 @@ impl Store {
       }
     }
 
-    // Clear disposable work index entries.
     let work_dir = self.root.join("work");
     let mut removed = 0usize;
     if work_dir.is_dir() {
@@ -669,7 +714,6 @@ impl Store {
       }
     }
 
-    // Remove unreferenced local blobs while retaining every attempt/prep/pinned blob.
     let blobs_root = self.root.join("blobs").join("sha256");
     if blobs_root.is_dir() {
       for prefix_entry in fs::read_dir(&blobs_root).map_err(|e| ArtflowError::io(&blobs_root, e))? {
@@ -690,6 +734,12 @@ impl Store {
     }
     Ok(removed)
   }
+}
+
+fn parse_attempt_filename_ts(file_name: &str) -> Option<DateTime<Utc>> {
+  let prefix = file_name.split_once('-')?.0;
+  let naive = NaiveDateTime::parse_from_str(prefix, "%Y%m%dT%H%M%S%.fZ").ok()?;
+  Some(DateTime::from_naive_utc_and_offset(naive, Utc))
 }
 
 pub fn default_color_space() -> ColorSpace {

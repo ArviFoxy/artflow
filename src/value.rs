@@ -7,7 +7,9 @@ use sha2::{Digest, Sha256};
 pub enum ValueType {
   Scalar,
   Text,
-  Bytes,
+  Params,
+  #[serde(alias = "bytes")]
+  Asset,
   Image,
   List(Box<ValueType>),
   Struct(String),
@@ -18,7 +20,8 @@ impl std::fmt::Display for ValueType {
     match self {
       Self::Scalar => write!(f, "scalar"),
       Self::Text => write!(f, "text"),
-      Self::Bytes => write!(f, "bytes"),
+      Self::Params => write!(f, "params"),
+      Self::Asset => write!(f, "asset"),
       Self::Image => write!(f, "image"),
       Self::List(inner) => write!(f, "list<{inner}>"),
       Self::Struct(name) => write!(f, "struct<{name}>"),
@@ -39,6 +42,34 @@ pub enum AlphaMode {
   Straight,
   Premultiplied,
   Opaque,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetData {
+  pub media_type: String,
+  pub extension: String,
+  pub bytes: Vec<u8>,
+  pub metadata: serde_json::Value,
+}
+
+impl AssetData {
+  pub fn new(
+    media_type: impl Into<String>,
+    extension: impl Into<String>,
+    bytes: Vec<u8>,
+  ) -> Self {
+    Self {
+      media_type: media_type.into(),
+      extension: extension.into(),
+      bytes,
+      metadata: serde_json::Value::Null,
+    }
+  }
+
+  pub fn with_metadata(mut self, metadata: serde_json::Value) -> Self {
+    self.metadata = metadata;
+    self
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,7 +153,8 @@ impl ImageData {
 pub enum Value {
   Scalar(f64),
   Text(String),
-  Bytes(Vec<u8>),
+  Params(serde_json::Value),
+  Asset(AssetData),
   Image(ImageData),
   List(Vec<Value>),
   Struct {
@@ -137,13 +169,14 @@ impl Value {
     match self {
       Self::Scalar(_) => ValueType::Scalar,
       Self::Text(_) => ValueType::Text,
-      Self::Bytes(_) => ValueType::Bytes,
+      Self::Params(_) => ValueType::Params,
+      Self::Asset(_) => ValueType::Asset,
       Self::Image(_) => ValueType::Image,
       Self::List(items) => {
         let inner = items
           .first()
           .map(Value::value_type)
-          .unwrap_or(ValueType::Bytes);
+          .unwrap_or(ValueType::Asset);
         ValueType::List(Box::new(inner))
       }
       Self::Struct { type_name, .. } => ValueType::Struct(type_name.clone()),
@@ -165,6 +198,29 @@ impl Value {
       Self::Text(s) => Ok(s),
       other => Err(ArtflowError::Other(format!(
         "Expected text, got {}",
+        other.value_type()
+      ))),
+    }
+  }
+
+  pub fn as_params(&self) -> Result<&serde_json::Value> {
+    match self {
+      Self::Params(v) => Ok(v),
+      Self::Struct {
+        type_name, json, ..
+      } if type_name == "yaml" => Ok(json),
+      other => Err(ArtflowError::Other(format!(
+        "Expected params, got {}",
+        other.value_type()
+      ))),
+    }
+  }
+
+  pub fn as_asset(&self) -> Result<&AssetData> {
+    match self {
+      Self::Asset(asset) => Ok(asset),
+      other => Err(ArtflowError::Other(format!(
+        "Expected asset, got {}",
         other.value_type()
       ))),
     }
@@ -266,9 +322,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
   hex::encode(hasher.finalize())
 }
 
+fn default_media_type() -> String {
+  "application/octet-stream".into()
+}
+
 /// Deterministic envelope encoding for storing any Value in CAS blobs.
-/// Note: Image values are stored separately as raw PNG bytes in CAS so the viewer
-/// can serve them directly, with a small JSON envelope referencing the PNG blob.
+/// Images and binary assets store raw bytes directly in CAS so the viewer and
+/// export pipeline can serve or publish them without re-encoding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StoredValueMeta {
@@ -279,9 +339,19 @@ pub enum StoredValueMeta {
     blob_sha256: String,
     bytes: usize,
   },
-  Bytes {
+  Params {
+    json_sha256: String,
+  },
+  #[serde(alias = "bytes")]
+  Asset {
     blob_sha256: String,
     bytes: usize,
+    #[serde(default = "default_media_type")]
+    media_type: String,
+    #[serde(default)]
+    extension: String,
+    #[serde(default)]
+    metadata: serde_json::Value,
   },
   Image {
     png_sha256: String,
@@ -313,9 +383,10 @@ impl StoredValueMeta {
   pub fn referenced_blobs(&self, out: &mut Vec<String>) {
     match self {
       Self::Scalar { .. } => {}
-      Self::Text { blob_sha256, .. } | Self::Bytes { blob_sha256, .. } => {
+      Self::Text { blob_sha256, .. } | Self::Asset { blob_sha256, .. } => {
         out.push(blob_sha256.clone());
       }
+      Self::Params { json_sha256 } => out.push(json_sha256.clone()),
       Self::Image { png_sha256, .. } => out.push(png_sha256.clone()),
       Self::List { items } => {
         for item in items {

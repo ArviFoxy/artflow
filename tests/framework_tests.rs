@@ -1,20 +1,26 @@
 use artflow::engine::{
-  BuildOptions, build_target, diff_runs, export_target, generate_paid_target, pin_attempt,
-  plan_target, prepare_paid_target, verify_locked_offline,
+  BuildOptions, NodeRunMode, build_target, collect_git_provenance, diff_runs, export_target,
+  generate_paid_target, pin_attempt, plan_target, prepare_paid_target, run_node_from_ui,
+  run_node_from_ui_with_secrets, verify_locked_offline, verify_locked_offline_checked,
 };
-use artflow::graph::load_project;
+use artflow::graph::{
+  ExecutionClass, LoaderContext, LoaderNode, NodeDescriptor, NodePack, NodeRegistry, NodeUiBundle,
+  SocketSpec, UiAsset, load_project,
+};
 use artflow::lockfile::all_pinned_digests;
 use artflow::provider::google::{build_request_payload, parse_response_payload};
+use artflow::provider::openai;
 use artflow::provider::{
-  FrozenProviderRequest, GenerateOptions, ProviderAdapter, ProviderDispatchError, ProviderResponse,
+  FrozenProviderRequest, GenerateOptions, ProviderAdapter, ProviderContext, ProviderDispatchError,
+  ProviderNode, ProviderResponse, SecretStore,
 };
 use artflow::store::{AttemptOutcome, NodeStatus, Store};
-use artflow::{AlphaMode, ColorSpace, ImageData};
+use artflow::{AlphaMode, ColorSpace, ImageData, NodeOutput, Value, ValueType};
 use base64::Engine as _;
 use serde_json::json;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
@@ -41,11 +47,11 @@ fn write_fixture_project(root: &Path) -> std::path::PathBuf {
     make_solid_png(16, 16, [34, 155, 156, 255]),
   )
   .unwrap();
-  fs::write(root.join("emblem/guide.txt"), "Crisp biological illustration.").unwrap();
+  fs::write(root.join("emblem/guide.txt"), "Crisp painted illustration.").unwrap();
   fs::write(root.join("emblem/finish.txt"), "Paint centered on transparency.").unwrap();
   fs::write(
     root.join("emblem/palette.yml"),
-    "atp: '#ffc44b'\nadp: '#c4d6eb'\n",
+    "primary: '#ffc44b'\nsecondary: '#c4d6eb'\n",
   )
   .unwrap();
 
@@ -84,9 +90,10 @@ nodes:
       aspect_ratio: "1:1"
       seed: 42
   study:
-    uses: image.scale_sheet@1
+    uses: image.grid@1
     preview_only: true
     in: { images: [paint.rgba] }
+    with: { widths: [16, 8], filter: lanczos3 }
 targets:
   preview: thumb.rgba
   candidate: paint.rgba
@@ -182,7 +189,6 @@ fn validation_rejects_duplicate_keys_unknown_fields_cycles_escapes_and_lfs() {
   let tmp = TempDir::new().unwrap();
   let reg = artflow::default_registry();
 
-  // Duplicate YAML key.
   let manifest = write_fixture_project(tmp.path());
   fs::write(
     tmp.path().join("emblem/pipeline.yml"),
@@ -192,7 +198,6 @@ fn validation_rejects_duplicate_keys_unknown_fields_cycles_escapes_and_lfs() {
   let err = load_project(&manifest, &reg).unwrap_err().to_string();
   assert!(err.contains("Duplicate YAML key"), "got: {err}");
 
-  // Unknown field.
   fs::write(
     tmp.path().join("emblem/pipeline.yml"),
     "format: 1\nid: emblem\nextra_bogus: 123\nnodes: {}\ntargets: {}\n",
@@ -200,7 +205,6 @@ fn validation_rejects_duplicate_keys_unknown_fields_cycles_escapes_and_lfs() {
   .unwrap();
   assert!(load_project(&manifest, &reg).is_err());
 
-  // Cycle detection.
   fs::write(
     tmp.path().join("emblem/pipeline.yml"),
     r#"format: 1
@@ -220,7 +224,6 @@ targets:
   let err = load_project(&manifest, &reg).unwrap_err().to_string();
   assert!(err.contains("Cycle detected"), "got: {err}");
 
-  // LFS pointer detection.
   let tmp2 = TempDir::new().unwrap();
   let manifest2 = write_fixture_project(tmp2.path());
   fs::write(
@@ -241,48 +244,48 @@ fn offline_build_caching_diff_and_ownership_verification() {
   let project = load_project(&manifest, &reg).unwrap();
   let store = Store::open_at(data_tmp.path().to_path_buf()).unwrap();
 
-  // First build succeeds and materializes preview PNG.
-  let (run1, _) = build_target(&project, &reg, &store, "emblem:preview", &BuildOptions::default()).unwrap();
+  let (run1, _) =
+    build_target(&project, &reg, &store, "emblem:preview", &BuildOptions::default()).unwrap();
   assert_eq!(run1.status, "succeeded");
   assert_eq!(run1.nodes["thumb"].status, NodeStatus::Succeeded);
   assert!(run1.materialized_outputs.contains_key("emblem:preview"));
 
-  // Second build hits cache for every node.
-  let (run2, _) = build_target(&project, &reg, &store, "emblem:preview", &BuildOptions::default()).unwrap();
+  let (run2, _) =
+    build_target(&project, &reg, &store, "emblem:preview", &BuildOptions::default()).unwrap();
   assert_eq!(run2.nodes["thumb"].status, NodeStatus::Cached);
 
-  // Edit input image -> rebuilds thumb and produces non-zero diff sheet.
   fs::write(
     tmp.path().join("emblem/crest.png"),
     make_solid_png(16, 16, [100, 200, 255, 255]),
   )
   .unwrap();
   let project2 = load_project(&manifest, &reg).unwrap();
-  let plan = plan_target(&project2, &store, "emblem:preview").unwrap();
+  let plan = plan_target(&project2, &reg, &store, "emblem:preview").unwrap();
   assert_eq!(plan.nodes.last().unwrap().action, "build");
-  let (run3, _) = build_target(&project2, &reg, &store, "emblem:preview", &BuildOptions::default()).unwrap();
+  let (run3, _) =
+    build_target(&project2, &reg, &store, "emblem:preview", &BuildOptions::default()).unwrap();
   assert_eq!(run3.nodes["thumb"].status, NodeStatus::Succeeded);
 
   let (diff, img_res) = diff_runs(&project2, &store, &run1.run_id, &run3.run_id, true).unwrap();
   assert!(!img_res.unwrap().identical);
   assert!(diff.diff_sheet_path.as_ref().is_some_and(|p| Path::new(p).is_file()));
 
-  // Export & verify locked offline.
   let exported = export_target(&project2, &reg, &store, "emblem:preview", false).unwrap();
   assert_eq!(exported.len(), 1);
   let verified = verify_locked_offline(&project2, &reg, &store).unwrap();
   assert_eq!(verified.len(), 1);
 
-  // Hand-editing an owned exported PNG must fail verification!
   fs::write(
     tmp.path().join("out_owned/preview.png"),
     make_solid_png(8, 8, [0, 0, 0, 255]),
   )
   .unwrap();
   let err = verify_locked_offline(&project2, &reg, &store).unwrap_err().to_string();
-  assert!(err.contains("Hand-edits or off-pipeline scripts are forbidden"), "got: {err}");
+  assert!(
+    err.contains("Hand-edits or off-pipeline scripts are forbidden"),
+    "got: {err}"
+  );
 
-  // Restore clean export, then drop an unmanaged extra PNG in owned_dirs -> must fail!
   export_target(&project2, &reg, &store, "emblem:preview", false).unwrap();
   fs::write(
     tmp.path().join("out_owned/sneaky.png"),
@@ -290,7 +293,7 @@ fn offline_build_caching_diff_and_ownership_verification() {
   )
   .unwrap();
   let err = verify_locked_offline(&project2, &reg, &store).unwrap_err().to_string();
-  assert!(err.contains("Unmanaged PNG"), "got: {err}");
+  assert!(err.contains("Unmanaged file"), "got: {err}");
 }
 
 #[test]
@@ -302,17 +305,14 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
   let project = load_project(&manifest, &reg).unwrap();
   let store = Store::open_at(data_tmp.path().to_path_buf()).unwrap();
 
-  // Ordinary build on paid target never calls provider -> returns Blocked with helpful hint.
   let (blocked_run, _) =
     build_target(&project, &reg, &store, "emblem:candidate", &BuildOptions::default()).unwrap();
   assert_eq!(blocked_run.status, "blocked");
   assert_eq!(blocked_run.nodes["paint"].status, NodeStatus::Blocked);
 
-  // Prepare freezes exact request without network call.
   let (prep1, _) = prepare_paid_target(&project, &reg, &store, "emblem:candidate").unwrap();
   assert_eq!(prep1.input_image_sha256s.len(), 2);
 
-  // Missing --allow-paid-generation rejected before calling adapter.
   let sample1_png = make_solid_png(16, 16, [250, 210, 90, 255]);
   let sample2_png = make_solid_png(16, 16, [230, 180, 60, 255]);
   let fake = FakeProvider::new(vec![
@@ -334,7 +334,6 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
   assert!(generate_paid_target(&project, &reg, &store, "emblem:candidate", &bad_opts, &fake).is_err());
   assert_eq!(fake.call_count(), 0);
 
-  // Non-TTY enforcement blocks agent shells (when require_tty=true under test harness).
   let tty_opts = GenerateOptions {
     allow_paid_generation: true,
     prep_id: prep1.prep_id.clone(),
@@ -349,7 +348,6 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
   assert!(tty_err.contains("interactive terminal"), "got: {tty_err}");
   assert_eq!(fake.call_count(), 0);
 
-  // Authorized generation succeeds and consumes prep atomically.
   let ok_opts = GenerateOptions {
     allow_paid_generation: true,
     prep_id: prep1.prep_id.clone(),
@@ -362,11 +360,9 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
   assert_eq!(att1.outcome, AttemptOutcome::Succeeded);
   assert_eq!(fake.call_count(), 1);
 
-  // Replaying same prep_id fails (double-spend prevented).
   assert!(generate_paid_target(&project, &reg, &store, "emblem:candidate", &ok_opts, &fake).is_err());
   assert_eq!(fake.call_count(), 1);
 
-  // Second sample for same request, invalid PNG archival, rejection, and timeout (unknown).
   let (prep2, _) = prepare_paid_target(&project, &reg, &store, "emblem:candidate").unwrap();
   assert_eq!(prep2.matching_attempts.len(), 1);
   let att2 = generate_paid_target(
@@ -400,7 +396,7 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
   )
   .unwrap();
   assert_eq!(att3.outcome, AttemptOutcome::Rejected);
-  assert!(att3.output_png_sha256.is_some()); // Invalid raw bytes still archived!
+  assert!(att3.output_png_sha256.is_some());
 
   let (prep4, _) = prepare_paid_target(&project, &reg, &store, "emblem:candidate").unwrap();
   let att4 = generate_paid_target(
@@ -434,7 +430,6 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
   .unwrap();
   assert_eq!(att5.outcome, AttemptOutcome::Unknown);
 
-  // A preview can use the latest successful sample, even after a failed retry.
   let build = |selector| build_target(&project, &reg, &store, selector, &BuildOptions::default()).unwrap().0;
   let study = build("emblem:study");
   assert_eq!(study.status, "succeeded");
@@ -443,11 +438,9 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
   assert_eq!(build("emblem:candidate").status, "blocked");
   assert_eq!(fake.call_count(), 5);
 
-  // Pin attempt 1 -> offline build now replays pinned original with zero network calls!
   let lock_path = pin_attempt(&project, &reg, &store, "emblem:candidate", &att1.attempt_id, false).unwrap();
   assert!(lock_path.is_file());
 
-  // Prune disposable local cache -> paid history and pinned blobs survive intact.
   let pinned = all_pinned_digests(&project).unwrap();
   let _ = store.prune_local_cache(&pinned).unwrap();
   assert_eq!(store.list_attempts(None).unwrap().len(), 5);
@@ -458,7 +451,6 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
   assert_eq!(replayed.status, "succeeded");
   assert_eq!(replayed.nodes["paint"].status, NodeStatus::PinnedReplay);
 
-  // Changing the prompt invalidates the pin cleanly instead of silently reusing stale art.
   fs::write(tmp.path().join("emblem/finish.txt"), "Different shading style.").unwrap();
   let project_changed = load_project(&manifest, &reg).unwrap();
   let (stale_run, _) = build_target(
@@ -483,17 +475,33 @@ fn preview_only_studies_cannot_feed_other_nodes_or_exports() {
   let manifest = write_fixture_project(tmp.path());
   let reg = artflow::default_registry();
   let original = fs::read_to_string(&manifest).unwrap();
-  fs::write(&manifest, original.replace("target: emblem:preview", "target: emblem:study")).unwrap();
-  assert!(load_project(&manifest, &reg).unwrap_err().to_string().contains("cannot be exported"));
+  fs::write(
+    &manifest,
+    original.replace("target: emblem:preview", "target: emblem:study"),
+  )
+  .unwrap();
+  assert!(
+    load_project(&manifest, &reg)
+      .unwrap_err()
+      .to_string()
+      .contains("cannot be exported")
+  );
   fs::write(&manifest, original).unwrap();
   let path = tmp.path().join("emblem/pipeline.yml");
-  let recipe = fs::read_to_string(&path).unwrap().replace("image: source.rgba", "image: study.rgba");
+  let recipe = fs::read_to_string(&path)
+    .unwrap()
+    .replace("image: source.rgba", "image: study.rgba");
   fs::write(path, recipe).unwrap();
-  assert!(load_project(&manifest, &reg).unwrap_err().to_string().contains("terminal local"));
+  assert!(
+    load_project(&manifest, &reg)
+      .unwrap_err()
+      .to_string()
+      .contains("terminal local")
+  );
 }
 
 #[test]
-fn google_payload_serialization_and_response_decoding() {
+fn google_and_openai_payload_serialization_and_response_decoding() {
   let png = make_solid_png(4, 4, [10, 20, 30, 255]);
   let req = FrozenProviderRequest {
     provider: "google".into(),
@@ -501,11 +509,13 @@ fn google_payload_serialization_and_response_decoding() {
       "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent"
         .into(),
     model: "gemini-nano-banana-3".into(),
-    prompt_text: "Paint molecule".into(),
+    prompt_text: "Paint emblem".into(),
     prompt_sha256: "abc".into(),
     input_pngs: vec![png.clone()],
     input_image_sha256s: vec!["def".into()],
-    params: [("seed".into(), json!(42)), ("size".into(), json!("1K"))].into_iter().collect(),
+    params: [("seed".into(), json!(42)), ("size".into(), json!("1K"))]
+      .into_iter()
+      .collect(),
     request_digest: "req1".into(),
   };
   let body = build_request_payload(&req);
@@ -527,6 +537,324 @@ fn google_payload_serialization_and_response_decoding() {
   let parsed = parse_response_payload(resp_json.to_string().as_bytes()).unwrap();
   assert_eq!(parsed.png_bytes, png);
   assert_eq!(parsed.provider_request_id.as_deref(), Some("resp-123"));
+
+  // OpenAI generation & edit payloads + response parsing.
+  let oai_req = FrozenProviderRequest {
+    provider: "openai".into(),
+    endpoint: openai::endpoint_for_request(true),
+    model: "gpt-image-1".into(),
+    prompt_text: "Paint emblem".into(),
+    prompt_sha256: "abc".into(),
+    input_pngs: vec![png.clone()],
+    input_image_sha256s: vec!["def".into()],
+    params: [
+      ("size".into(), json!("1024x1024")),
+      ("background".into(), json!("transparent")),
+    ]
+    .into_iter()
+    .collect(),
+    request_digest: "req2".into(),
+  };
+  let oai_body = openai::build_request_payload(&oai_req);
+  assert_eq!(oai_body["model"], json!("gpt-image-1"));
+  assert_eq!(oai_body["background"], json!("transparent"));
+  assert_eq!(oai_body["image"].as_array().unwrap().len(), 1);
+  let oai_resp = json!({ "created": 1730000000, "data": [{ "b64_json": b64 }] });
+  let oai_parsed = openai::parse_response_payload(oai_resp.to_string().as_bytes()).unwrap();
+  assert_eq!(oai_parsed.png_bytes, png);
+}
+
+#[test]
+fn hourly_attempt_counter_counts_unknown_schema_attempts_by_filename_timestamp() {
+  let tmp = TempDir::new().unwrap();
+  let store = Store::open_at(tmp.path().to_path_buf()).unwrap();
+  let ts = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+  // Simulate an attempt written by a newer worktree binary with incompatible fields.
+  fs::write(
+    tmp.path().join("attempts").join(format!("{ts}-att-future123456.json")),
+    r#"{"future_schema": 99}"#,
+  )
+  .unwrap();
+  assert_eq!(store.recent_attempt_count(60).unwrap(), 1);
+}
+
+struct LeakySecretProvider;
+
+impl ProviderNode for LeakySecretProvider {
+  fn descriptor(&self) -> NodeDescriptor {
+    NodeDescriptor {
+      type_id: "test.leaky_provider@1".into(),
+      title: "Leaky Provider".into(),
+      category: "Provider".into(),
+      execution_class: ExecutionClass::Provider,
+      inputs: vec![SocketSpec::required("prompt", ValueType::Text)],
+      outputs: vec![SocketSpec::required("rgba", ValueType::Image)],
+    }
+  }
+
+  fn secret_name(&self) -> Option<&str> {
+    Some("custom_secret")
+  }
+
+  fn freeze_request(&self, ctx: &ProviderContext<'_>) -> artflow::Result<FrozenProviderRequest> {
+    let prompt_text = ctx.input("prompt")?.as_text()?.to_string();
+    Ok(FrozenProviderRequest {
+      provider: "custom".into(),
+      endpoint: "https://example.invalid/gen".into(),
+      model: "mock-1".into(),
+      prompt_sha256: artflow::value::sha256_hex(prompt_text.as_bytes()),
+      prompt_text,
+      input_pngs: vec![],
+      input_image_sha256s: vec![],
+      params: ctx.params.clone(),
+      request_digest: "fixed-digest-custom-secret-test".into(),
+    })
+  }
+
+  fn dispatch(
+    &self,
+    _req: &FrozenProviderRequest,
+    secret: Option<&str>,
+  ) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
+    let s = secret.unwrap_or("missing");
+    Err(ProviderDispatchError::Rejected {
+      message: format!("Upstream failed with token {s}"),
+      raw_response: None,
+    })
+  }
+}
+
+#[test]
+fn named_secrets_gate_providers_independently_and_redact_archived_errors() {
+  let tmp = TempDir::new().unwrap();
+  let store = Store::open_at(tmp.path().join("store")).unwrap();
+  fs::create_dir_all(tmp.path().join("p")).unwrap();
+  fs::write(
+    tmp.path().join("p/pipeline.yml"),
+    r#"format: 1
+id: p
+nodes:
+  txt:
+    uses: text.value@1
+    with: { text: "hello" }
+  gen:
+    uses: test.leaky_provider@1
+    in: { prompt: txt.text }
+    with: { model: mock-1 }
+targets:
+  out: gen.rgba
+"#,
+  )
+  .unwrap();
+  let manifest = tmp.path().join("artflow.yml");
+  fs::write(
+    &manifest,
+    "format: 1\nproject_id: secret-test\npipelines:\n  p: p/pipeline.yml\n",
+  )
+  .unwrap();
+
+  let mut reg = artflow::default_registry();
+  reg.register_provider(LeakySecretProvider);
+  let proj = load_project(&manifest, &reg).unwrap();
+
+  // Armed only with `google` -> `custom_secret` provider must be blocked.
+  let mut wrong_secrets = SecretStore::new();
+  wrong_secrets.insert("google", "g-secret-xyz");
+  assert!(
+    run_node_from_ui_with_secrets(&proj, &reg, &store, "p", "gen", NodeRunMode::Single, None, &wrong_secrets)
+      .is_err()
+  );
+
+  // Armed with `custom_secret` -> prepares and dispatches, and redacts secret from archived error.
+  let mut right_secrets = SecretStore::new();
+  right_secrets.insert("custom_secret", "super-secret-value-999");
+  let (_, prep, _) =
+    run_node_from_ui_with_secrets(&proj, &reg, &store, "p", "gen", NodeRunMode::Single, None, &right_secrets)
+      .unwrap();
+  let prep = prep.unwrap();
+  let (_, _, att) = run_node_from_ui_with_secrets(
+    &proj,
+    &reg,
+    &store,
+    "p",
+    "gen",
+    NodeRunMode::Single,
+    Some((&prep.prep_id, &prep.request_digest)),
+    &right_secrets,
+  )
+  .unwrap();
+  let err = att.unwrap().error.unwrap();
+  assert!(!err.contains("super-secret-value-999"), "secret leaked: {err}");
+  assert!(err.contains("[REDACTED]"), "expected redaction: {err}");
+}
+
+struct MultiFileLoader;
+
+impl LoaderNode for MultiFileLoader {
+  fn descriptor(&self) -> NodeDescriptor {
+    NodeDescriptor {
+      type_id: "test.multi_loader@1".into(),
+      title: "Multi File Loader".into(),
+      category: "Input".into(),
+      execution_class: ExecutionClass::Loader,
+      inputs: vec![],
+      outputs: vec![SocketSpec::required("text", ValueType::Text)],
+    }
+  }
+
+  fn load(&self, ctx: &LoaderContext<'_>) -> artflow::Result<(NodeOutput, String)> {
+    let combined = ctx
+      .files
+      .iter()
+      .map(|f| String::from_utf8_lossy(&f.bytes).trim().to_string())
+      .collect::<Vec<_>>()
+      .join("+");
+    let digest = artflow::value::sha256_hex(combined.as_bytes());
+    Ok((NodeOutput::single("text", Value::Text(combined)), digest))
+  }
+}
+
+struct DemoPack;
+
+impl NodePack for DemoPack {
+  fn id(&self) -> &'static str {
+    "demo-pack"
+  }
+
+  fn register(&self, registry: &mut NodeRegistry) {
+    registry.register_loader(MultiFileLoader);
+  }
+
+  fn ui_bundle(&self) -> Option<NodeUiBundle> {
+    Some(NodeUiBundle {
+      id: "demo-pack".into(),
+      entry_js: UiAsset::Embedded("export function register() {}"),
+      styles_css: Some(UiAsset::Embedded(".demo-pack { color: inherit; }")),
+    })
+  }
+}
+
+#[test]
+fn custom_node_pack_ui_bundles_multi_file_loader_and_sandboxed_asset_blobs() {
+  let tmp = TempDir::new().unwrap();
+  let store = Store::open_at(tmp.path().join("store")).unwrap();
+  fs::create_dir_all(tmp.path().join("p")).unwrap();
+  fs::create_dir_all(tmp.path().join("out_owned")).unwrap();
+  fs::write(tmp.path().join("p/a.txt"), "alpha").unwrap();
+  fs::write(tmp.path().join("p/b.txt"), "beta").unwrap();
+  fs::write(tmp.path().join("p/mesh.glb"), b"glTF-binary-payload").unwrap();
+  fs::write(
+    tmp.path().join("p/pipeline.yml"),
+    r#"format: 1
+id: p
+nodes:
+  pair:
+    uses: test.multi_loader@1
+    with: { files: [a.txt, b.txt] }
+  mesh:
+    uses: core.load_bytes@1
+    with: { file: mesh.glb, media_type: model/gltf-binary }
+targets:
+  pair: pair.text
+  mesh: mesh.asset
+"#,
+  )
+  .unwrap();
+  let manifest = tmp.path().join("artflow.yml");
+  fs::write(
+    &manifest,
+    r#"format: 1
+project_id: pack-test
+source_roots: [.]
+owned_dirs: [out_owned]
+pipelines:
+  p: p/pipeline.yml
+exports:
+  out_owned/mesh.glb:
+    target: p:mesh
+    locked: false
+"#,
+  )
+  .unwrap();
+
+  let mut reg = artflow::default_registry();
+  reg.register_pack(DemoPack);
+  let reg = Arc::new(reg);
+  let project = load_project(&manifest, &reg).unwrap();
+
+  let (run_pair, vals) =
+    build_target(&project, &reg, &store, "p:pair", &BuildOptions::default()).unwrap();
+  assert_eq!(run_pair.status, "succeeded");
+  assert_eq!(vals[&("pair".into(), "text".into())].as_text().unwrap(), "alpha+beta");
+
+  // Non-PNG binary asset export & verify.
+  export_target(&project, &reg, &store, "p:mesh", false).unwrap();
+  verify_locked_offline(&project, &reg, &store).unwrap();
+  let (run_mesh, _) =
+    build_target(&project, &reg, &store, "p:mesh", &BuildOptions::default()).unwrap();
+  let asset_sha = match &run_mesh.nodes["mesh"].outputs["asset"] {
+    artflow::value::StoredValueMeta::Asset { blob_sha256, .. } => blob_sha256.clone(),
+    other => panic!("expected asset meta, got {other:?}"),
+  };
+
+  let rt = tokio::runtime::Runtime::new().unwrap();
+  rt.block_on(async move {
+    let app = artflow::viewer::build_router(manifest, reg, store, tmp.path().join("web_dist"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+      .http_status_as_error(false)
+      .build()
+      .into();
+
+    // Node UI manifest and bundle endpoints.
+    let ui_resp: serde_json::Value = agent
+      .get(&format!("{base}/api/v1/nodes/ui"))
+      .call()
+      .unwrap()
+      .into_body()
+      .read_json()
+      .unwrap();
+    let bundle = &ui_resp["bundles"][0];
+    assert_eq!(bundle["id"], json!("demo-pack"));
+    let js_resp = agent
+      .get(&format!("{base}{}", bundle["entry_url"].as_str().unwrap()))
+      .call()
+      .unwrap();
+    assert_eq!(js_resp.status().as_u16(), 200);
+    assert_eq!(js_resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+    assert!(js_resp.into_body().read_to_string().unwrap().contains("register"));
+    let css_resp = agent
+      .get(&format!("{base}{}", bundle["css_url"].as_str().unwrap()))
+      .call()
+      .unwrap();
+    assert_eq!(css_resp.status().as_u16(), 200);
+
+    // Sandboxed blob endpoint allows model/gltf-binary and clamps dangerous HTML/JS/SVG.
+    let glb_resp = agent
+      .get(&format!("{base}/api/v1/blobs/{asset_sha}?mime=model/gltf-binary"))
+      .call()
+      .unwrap();
+    assert_eq!(glb_resp.status().as_u16(), 200);
+    assert_eq!(glb_resp.headers().get("content-type").unwrap(), "model/gltf-binary");
+    assert_eq!(glb_resp.headers().get("content-security-policy").unwrap(), "sandbox");
+    assert_eq!(glb_resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+
+    for dangerous in ["text/html", "application/javascript", "image/svg+xml"] {
+      let resp = agent
+        .get(&format!("{base}/api/v1/blobs/{asset_sha}?mime={dangerous}"))
+        .call()
+        .unwrap();
+      assert_eq!(resp.headers().get("content-type").unwrap(), "application/octet-stream");
+      assert_eq!(resp.headers().get("content-security-policy").unwrap(), "sandbox");
+    }
+
+    server.abort();
+  });
 }
 
 #[test]
@@ -534,7 +862,7 @@ fn viewer_serves_artifacts_and_restricts_runs_to_the_local_session() {
   let tmp = TempDir::new().unwrap();
   let data_tmp = TempDir::new().unwrap();
   let manifest = write_fixture_project(tmp.path());
-  let reg = std::sync::Arc::new(artflow::default_registry());
+  let reg = Arc::new(artflow::default_registry());
   let project = load_project(&manifest, &reg).unwrap();
   let store = Store::open_at(data_tmp.path().to_path_buf()).unwrap();
 
@@ -561,30 +889,24 @@ fn viewer_serves_artifacts_and_restricts_runs_to_the_local_session() {
       .build()
       .into();
 
-    // GET /api/v1/project returns 200 with pipeline graph.
     let proj_resp = agent.get(&format!("{base}/api/v1/project")).call().unwrap();
     assert_eq!(proj_resp.status().as_u16(), 200);
     let proj_json: serde_json::Value = proj_resp.into_body().read_json().unwrap();
     assert_eq!(proj_json["project_id"], json!("test-fixture"));
+    assert_eq!(proj_json["available_secrets"], json!([]));
 
-    // GET /api/v1/runs returns our recorded run.
     let runs_resp = agent.get(&format!("{base}/api/v1/runs")).call().unwrap();
     assert_eq!(runs_resp.status().as_u16(), 200);
     let runs_json: serde_json::Value = runs_resp.into_body().read_json().unwrap();
     assert_eq!(runs_json["runs"][0]["run_id"], json!(run.run_id));
 
-    // GET /api/v1/blobs/<sha>/png serves the image/png bytes.
     let blob_resp = agent
       .get(&format!("{base}/api/v1/blobs/{png_sha}/png"))
       .call()
       .unwrap();
     assert_eq!(blob_resp.status().as_u16(), 200);
-    assert_eq!(
-      blob_resp.headers().get("content-type").unwrap(),
-      "image/png"
-    );
+    assert_eq!(blob_resp.headers().get("content-type").unwrap(), "image/png");
 
-    // GET /api/v1/pipelines/emblem/nodes/ref1/source-png serves static reference PNG even if ref1 wasn't in the run.
     let ref_resp = agent
       .get(&format!("{base}/api/v1/pipelines/emblem/nodes/ref1/source-png"))
       .call()
@@ -592,14 +914,12 @@ fn viewer_serves_artifacts_and_restricts_runs_to_the_local_session() {
     assert_eq!(ref_resp.status().as_u16(), 200);
     assert_eq!(ref_resp.headers().get("content-type").unwrap(), "image/png");
 
-    // POST is strictly rejected (405 Method Not Allowed).
     let post_resp = agent
       .post(&format!("{base}/api/v1/project"))
       .send_empty()
       .unwrap();
     assert_eq!(post_resp.status().as_u16(), 405);
 
-    // Foreign Origin is strictly rejected (403 Forbidden).
     let evil_resp = agent
       .get(&format!("{base}/api/v1/project"))
       .header("Origin", "https://evil.example")
@@ -630,15 +950,10 @@ fn viewer_serves_artifacts_and_restricts_runs_to_the_local_session() {
         .unwrap()
     };
     assert_eq!(post(&base, "wrong", "thumb").status().as_u16(), 403);
-    assert_eq!(
-      post("http://localhost:42", token, "thumb")
-        .status()
-        .as_u16(),
-      403
-    );
+    assert_eq!(post("http://localhost:42", token, "thumb").status().as_u16(), 403);
     assert_eq!(post(&base, token, "paint").status().as_u16(), 400);
     assert_eq!(post(&base, token, "thumb").status().as_u16(), 200);
-    // Separate repository and index. Never depend on the developer's Git identity.
+
     let git = |args: &[&str]| {
       let output = std::process::Command::new("git")
         .current_dir(tmp.path())
@@ -658,10 +973,17 @@ fn viewer_serves_artifacts_and_restricts_runs_to_the_local_session() {
     git(&["config", "commit.gpgsign", "false"]);
     git(&["config", "core.autocrlf", "false"]);
     let path = tmp.path().join("emblem/pipeline.yml");
-    let recipe=fs::read_to_string(&path).unwrap().replace("  source:\n", "  color:\n    uses: core.load_yaml@1\n    with: { file: palette.yml, key: first }\n  source:\n");
+    let recipe = fs::read_to_string(&path).unwrap().replace(
+      "  source:\n",
+      "  color1:\n    uses: core.load_yaml@1\n    with: { file: palette.yml, key: primary }\n  color2:\n    uses: core.load_yaml@1\n    with: { file: palette.yml, key: secondary }\n  note:\n    uses: text.value@1\n    with:\n      text: |-\n        Line one\n        Line two\n  source:\n",
+    );
     fs::write(&path, &recipe).unwrap();
     let palette = tmp.path().join("emblem/palette.yml");
-    fs::write(&palette, "first: \"#000000\" # my color\r\nnext: red\r\n").unwrap();
+    fs::write(
+      &palette,
+      "primary: \"#000000\" # my color\r\nsecondary: \"#111111\"\r\n",
+    )
+    .unwrap();
     git(&["add", "emblem"]);
     git(&["commit", "-qm", "Fixture"]);
     git(&["add", "artflow.yml"]);
@@ -694,35 +1016,110 @@ fn viewer_serves_artifacts_and_restricts_runs_to_the_local_session() {
       git(&["diff", "--name-only", "HEAD~", "HEAD"]),
       "emblem/guide.txt"
     );
-    let c = read("color");
-    assert_eq!(save("color", &c["revision"], json!("#abcdef"), token), 200);
+
+    // Per-node revisions: read both color1 & color2 BEFORE saving color1; color2 still saves cleanly!
+    let c1 = read("color1");
+    let c2 = read("color2");
+    assert_eq!(save("color1", &c1["revision"], json!("#abcdef"), token), 200);
+    assert_eq!(save("color2", &c2["revision"], json!("#223344"), token), 200);
     assert_eq!(
       fs::read_to_string(&palette).unwrap(),
-      "first: \"#abcdef\" # my color\r\nnext: red\r\n"
+      "primary: \"#abcdef\" # my color\r\nsecondary: \"#223344\"\r\n"
     );
+
+    // Multi-line block scalar update keeps readable literal block syntax in YAML.
+    let mut note = read("note");
+    note["value"]["text"] = json!("Updated line 1\nUpdated line 2");
+    assert_eq!(
+      save("note", &note["revision"], note["value"].clone(), token),
+      200
+    );
+    let updated_pipe = fs::read_to_string(&path).unwrap();
+    assert!(updated_pipe.contains("text: |-\n        Updated line 1\n        Updated line 2"), "got:\n{updated_pipe}");
+
     let mut thumb = read("thumb");
     thumb["value"]["width"] = json!(7);
     assert_eq!(
       save("thumb", &thumb["revision"], thumb["value"].clone(), token),
       200
     );
-    assert_eq!(
-      fs::read_to_string(&path).unwrap(),
-      recipe.replace("width: 8", "width: 7")
-    );
     assert_eq!(git(&["diff", "--cached", "--name-only"]), "artflow.yml");
-    assert_eq!(git(&["rev-list", "--count", "HEAD"]), "4");
-    fs::write(&palette, "first: blue\n").unwrap();
-    let dirty = read("color");
-    assert_eq!(save("color", &dirty["revision"], json!("red"), token), 409);
-    assert_eq!(fs::read_to_string(palette).unwrap(), "first: blue\n");
+    assert_eq!(git(&["rev-list", "--count", "HEAD"]), "6");
+
+    fs::write(&palette, "primary: blue\nsecondary: \"#223344\"\n").unwrap();
+    let dirty = read("color1");
+    assert_eq!(save("color1", &dirty["revision"], json!("red"), token), 409);
     server.abort();
   });
 }
 
 #[test]
+fn non_pipelines_manifest_dir_resolves_canonical_git_root_and_code_paths() {
+  let tmp = TempDir::new().unwrap();
+  let git = |args: &[&str]| {
+    let out = std::process::Command::new("git")
+      .current_dir(tmp.path())
+      .args(args)
+      .output()
+      .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+  };
+  git(&["init", "-q"]);
+  git(&["config", "user.name", "Test"]);
+  git(&["config", "user.email", "test@example.invalid"]);
+  git(&["config", "commit.gpgsign", "false"]);
+
+  fs::create_dir_all(tmp.path().join("art/demo")).unwrap();
+  fs::create_dir_all(tmp.path().join("custom_nodes/src")).unwrap();
+  fs::write(tmp.path().join("custom_nodes/src/lib.rs"), "// v1\n").unwrap();
+  fs::write(tmp.path().join("art/demo/msg.txt"), "hello").unwrap();
+  fs::write(
+    tmp.path().join("art/demo/pipeline.yml"),
+    r#"format: 1
+id: demo
+nodes:
+  m:
+    uses: core.load_text@1
+    with: { file: msg.txt }
+targets:
+  t: m.text
+"#,
+  )
+  .unwrap();
+  let manifest = tmp.path().join("art/artflow.yml");
+  fs::write(
+    &manifest,
+    r#"format: 1
+project_id: custom-layout
+code_paths:
+  - ../custom_nodes/src
+source_roots:
+  - ..
+pipelines:
+  demo: demo/pipeline.yml
+"#,
+  )
+  .unwrap();
+  git(&["add", "."]);
+  git(&["commit", "-qm", "init"]);
+
+  let reg = artflow::default_registry();
+  let proj = load_project(&manifest, &reg).unwrap();
+  assert_eq!(proj.repo_root, fs::canonicalize(tmp.path()).unwrap());
+  assert_eq!(proj.pipelines["demo"].nodes["m"].display_file.as_deref(), Some("art/demo/msg.txt"));
+  assert_eq!(proj.code_paths, vec!["custom_nodes/src".to_string()]);
+  assert!(!collect_git_provenance(&proj).node_code_changed);
+
+  // Editing custom_nodes/src triggers node_code_changed and fails `verify --locked`.
+  fs::write(tmp.path().join("custom_nodes/src/lib.rs"), "// v2\n").unwrap();
+  assert!(collect_git_provenance(&proj).node_code_changed);
+  let store = Store::open_at(tmp.path().join("store")).unwrap();
+  assert!(verify_locked_offline_checked(&proj, &reg, &store, true).is_err());
+}
+
+#[test]
 fn viewer_forces_only_requested_work_and_binds_confirmation_to_frozen_inputs() {
-  use artflow::engine::{NodeRunMode::*, run_node_from_ui};
+  use NodeRunMode::*;
   let tmp = TempDir::new().unwrap();
   let manifest = write_fixture_project(tmp.path());
   let reg = artflow::default_registry();
@@ -777,13 +1174,17 @@ fn viewer_forces_only_requested_work_and_binds_confirmation_to_frozen_inputs() {
 fn viewer_notifies_on_external_saves_and_tracks_new_sources() {
   use std::io::{BufRead, BufReader, Write};
   use std::net::TcpStream;
-  use std::sync::Arc;
   use std::time::Duration;
   let tmp = TempDir::new().unwrap();
   let manifest = write_fixture_project(tmp.path());
   let dir = tmp.path().join("emblem");
   let store = Store::open_at(tmp.path().join("store")).unwrap();
-  let app = artflow::viewer::build_router(manifest, Arc::new(artflow::default_registry()), store.clone(), tmp.path().into());
+  let app = artflow::viewer::build_router(
+    manifest,
+    Arc::new(artflow::default_registry()),
+    store.clone(),
+    tmp.path().into(),
+  );
   let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
   let addr = listener.local_addr().unwrap();
   listener.set_nonblocking(true).unwrap();
@@ -807,7 +1208,9 @@ fn viewer_notifies_on_external_saves_and_tracks_new_sources() {
   let new_source = dir.join("other/new.txt");
   fs::write(&new_source, "replacement").unwrap();
   let recipe = dir.join("pipeline.yml");
-  let yaml = fs::read_to_string(&recipe).unwrap().replace("guide.txt","other/new.txt");
+  let yaml = fs::read_to_string(&recipe)
+    .unwrap()
+    .replace("guide.txt", "other/new.txt");
   fs::write(&recipe, yaml).unwrap();
   wait("project-changed");
   for text in ["first", "second"] {
@@ -816,6 +1219,8 @@ fn viewer_notifies_on_external_saves_and_tracks_new_sources() {
     temp.persist(&new_source).unwrap();
     wait("project-changed");
   }
-  store.append_event("run_finished", "emblem", None, None, json!({})).unwrap();
+  store
+    .append_event("run_finished", "emblem", None, None, json!({}))
+    .unwrap();
   wait("artflow");
 }

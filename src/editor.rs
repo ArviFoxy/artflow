@@ -1,8 +1,12 @@
 //! Edit only the tracked source selected by a resolved node. The client
 //! supplies values, never a path, Git options, or YAML syntax.
-use crate::{ArtflowError, LoadedProject, Result, graph::ExecutionClass, value::sha256_hex};
+use crate::{
+  ArtflowError, LoadedProject, Result, ValueType,
+  graph::ExecutionClass,
+  value::{canonical_json_bytes, sha256_hex},
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
   fs,
   path::{Path, PathBuf},
@@ -41,9 +45,13 @@ pub fn source(project: &LoadedProject, pipeline: &str, id: &str) -> Result<Sourc
     .get(pipeline)
     .ok_or_else(|| fail("Unknown pipeline"))?;
   let node = pipe.nodes.get(id).ok_or_else(|| fail("Unknown node"))?;
-  let text = node.uses == "core.load_text@1";
+
+  let primary_out = node.outputs.first().map(|s| &s.value_type);
+  let text = node.execution_class == ExecutionClass::Loader
+    && matches!(primary_out, Some(ValueType::Text));
+
   let (path, keys) = if node.execution_class == ExecutionClass::Loader {
-    if !text && node.uses != "core.load_yaml@1" {
+    if !text && !matches!(primary_out, Some(ValueType::Params)) {
       return Err(fail("This source is binary"));
     }
     let path = node
@@ -63,6 +71,7 @@ pub fn source(project: &LoadedProject, pipeline: &str, id: &str) -> Result<Sourc
     }
     (&pipe.path, vec!["nodes".into(), id.into(), "with".into()])
   };
+
   let rel = path
     .strip_prefix(&project.repo_root)
     .map_err(|_| fail("Source outside project"))?;
@@ -83,7 +92,15 @@ pub fn source(project: &LoadedProject, pipeline: &str, id: &str) -> Result<Sourc
     }
     v
   };
-  let revision = sha256_hex(&serde_json::to_vec(&(&file, &keys, &original)).unwrap());
+
+  // Scope revision to `(file, keys, value_at_keys)` so saving a sibling node in
+  // `pipeline.yml` or `palette.yml` does not invalidate unrelated open drafts.
+  let revision_payload = json!({
+    "file": &file,
+    "keys": &keys,
+    "value": &value,
+  });
+  let revision = sha256_hex(&canonical_json_bytes(&revision_payload)?);
   Ok(Source {
     file,
     revision,
@@ -95,14 +112,13 @@ pub fn source(project: &LoadedProject, pipeline: &str, id: &str) -> Result<Sourc
   })
 }
 
-// Descend only through a single unambiguous mapping or sequence. Replacing
-// scalar byte ranges preserves comments, ordering and other nodes verbatim.
 fn children(n: Node<'_>) -> Vec<Node<'_>> {
   let mut c = n.walk();
   n.named_children(&mut c)
     .filter(|v| v.kind() != "comment")
     .collect()
 }
+
 fn unwrap_yaml(mut n: Node<'_>) -> Result<Node<'_>> {
   while matches!(
     n.kind(),
@@ -116,6 +132,7 @@ fn unwrap_yaml(mut n: Node<'_>) -> Result<Node<'_>> {
   }
   Ok(n)
 }
+
 fn member<'a>(n: Node<'a>, key: &str, raw: &str) -> Result<Node<'a>> {
   for pair in children(unwrap_yaml(n)?) {
     if let Some(k) = pair.child_by_field_name("key")
@@ -129,6 +146,58 @@ fn member<'a>(n: Node<'a>, key: &str, raw: &str) -> Result<Node<'a>> {
     }
   }
   Err(fail("YAML field not found"))
+}
+
+fn inside_flow_collection(n: Node<'_>) -> bool {
+  let mut cur = n.parent();
+  while let Some(p) = cur {
+    if matches!(p.kind(), "flow_mapping" | "flow_sequence") {
+      return true;
+    }
+    cur = p.parent();
+  }
+  false
+}
+
+fn format_block_scalar(raw: &str, n: Node<'_>, new_str: &str) -> String {
+  let line_start = raw[..n.start_byte()]
+    .rfind('\n')
+    .map_or(0, |i| i + 1);
+  let key_indent = raw[line_start..]
+    .bytes()
+    .take_while(|b| *b == b' ')
+    .count();
+  let content_indent = " ".repeat(key_indent + 2);
+  let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+
+  let normalized = new_str.replace("\r\n", "\n");
+  let (chomp, body) = if !normalized.ends_with('\n') {
+    ("-", normalized.as_str())
+  } else if normalized.ends_with("\n\n") {
+    ("+", &normalized[..normalized.len() - 1])
+  } else {
+    ("", &normalized[..normalized.len() - 1])
+  };
+  let needs_indent_indicator = body
+    .split('\n')
+    .find(|line| !line.is_empty())
+    .is_some_and(|line| line.starts_with(' '));
+  let indent_indicator = if needs_indent_indicator { "2" } else { "" };
+
+  let mut out = format!("|{indent_indicator}{chomp}");
+  for line in body.split('\n') {
+    out.push_str(eol);
+    if !line.is_empty() {
+      out.push_str(&content_indent);
+      out.push_str(line);
+    }
+  }
+  // Preserve trailing newline if the original block_scalar span included it.
+  let orig_span = &raw[n.byte_range()];
+  if orig_span.ends_with('\n') {
+    out.push_str(eol);
+  }
+  out
 }
 
 fn scalar_changes(
@@ -162,16 +231,30 @@ fn scalar_changes(
         scalar_changes(raw, xs[i], v, &b[i], edits)?;
       }
     }
-    (Value::Number(_), Value::Number(_))
-    | (Value::Bool(_), Value::Bool(_))
-    | (Value::String(_), Value::String(_)) => {
+    (Value::Number(_), Value::Number(_)) | (Value::Bool(_), Value::Bool(_)) => {
+      if !matches!(
+        n.kind(),
+        "plain_scalar" | "single_quote_scalar" | "double_quote_scalar"
+      ) {
+        return Err(fail("Expected a scalar YAML value"));
+      }
+      edits.push((n.byte_range(), new.to_string()));
+    }
+    (Value::String(_), Value::String(new_str)) => {
       if !matches!(
         n.kind(),
         "plain_scalar" | "single_quote_scalar" | "double_quote_scalar" | "block_scalar"
       ) {
         return Err(fail("Expected a scalar YAML value"));
       }
-      edits.push((n.byte_range(), new.to_string()));
+      let replacement = if !inside_flow_collection(n)
+        && (n.kind() == "block_scalar" || new_str.contains('\n'))
+      {
+        format_block_scalar(raw, n, new_str)
+      } else {
+        serde_json::to_string(new_str).map_err(|e| fail(e.to_string()))?
+      };
+      edits.push((n.byte_range(), replacement));
     }
     _ => return Err(fail("Keep the original property types and structure")),
   }
@@ -269,7 +352,10 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
 fn replace(path: &Path, expected: &str, new: &str) -> Result<()> {
   use std::io::Write;
   let io = |e| ArtflowError::io(path, e);
-  let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(io)?;
+  let parent = path
+    .parent()
+    .ok_or_else(|| fail("Source file has no parent directory"))?;
+  let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
   temp
     .as_file()
     .set_permissions(fs::metadata(path).map_err(io)?.permissions())
@@ -326,7 +412,7 @@ pub fn save(project: &LoadedProject, pipeline: &str, id: &str, edit: Edit) -> Re
   let message = format!("Edit {pipeline} node {id} in {}", src.file);
   replace(&src.path, &src.original, &updated)?;
   if let Err(err) = git(root, &["commit", "--only", "-m", &message, "--", &src.file]) {
-    replace(&src.path, &updated, &src.original)?;
+    let _ = replace(&src.path, &updated, &src.original);
     return Err(fail(format!(
       "Commit failed. Your draft is still open. {err}"
     )));

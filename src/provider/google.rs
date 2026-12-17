@@ -1,13 +1,15 @@
 use crate::error::{ArtflowError, Result};
+use crate::graph::{ExecutionClass, NodeDescriptor, ResolvedNode, SocketSpec};
 use crate::provider::{
-  FrozenProviderRequest, ProviderAdapter, ProviderDispatchError, ProviderResponse,
+  FrozenProviderRequest, GOOGLE_IMAGE_NODE_TYPE, ProviderAdapter, ProviderContext,
+  ProviderDispatchError, ProviderNode, ProviderResponse, redact_secret,
 };
+use crate::value::{ImageData, Value, ValueType, canonical_json_bytes, sha256_hex};
 use base64::Engine as _;
 use serde_json::json;
 
 const ALLOWED_HOST: &str = "https://generativelanguage.googleapis.com";
-/// Human-only environment variable (deliberately NOT the generic GEMINI_API_KEY
-/// that agent harnesses may inherit, so agent shells stay isolated from billing).
+/// Legacy human-only environment variable kept as an alias for `ARTFLOW_HUMAN_GOOGLE_KEY`.
 pub const HUMAN_API_KEY_ENV: &str = "ARTFLOW_HUMAN_GEMINI_API_KEY";
 
 pub fn endpoint_for_model(model: &str) -> Result<String> {
@@ -23,6 +25,52 @@ pub fn endpoint_for_model(model: &str) -> Result<String> {
   Ok(format!(
     "{ALLOWED_HOST}/v1beta/models/{model}:generateContent"
   ))
+}
+
+/// Computes the canonical Google request digest strictly from the exact bytes sent
+/// (adapter, endpoint, model, prompt bytes, ordered input PNG bytes, explicit params).
+pub fn freeze_google_request(
+  node: &ResolvedNode,
+  prompt_text: String,
+  input_images: &[ImageData],
+) -> Result<FrozenProviderRequest> {
+  let model = node
+    .params
+    .get("model")
+    .and_then(serde_json::Value::as_str)
+    .ok_or_else(|| ArtflowError::PaidBlocked("An explicit Gemini model is required".into()))?
+    .to_string();
+  let endpoint = endpoint_for_model(&model)?;
+  let prompt_sha256 = sha256_hex(prompt_text.as_bytes());
+  let mut input_pngs = Vec::with_capacity(input_images.len());
+  let mut input_image_sha256s = Vec::with_capacity(input_images.len());
+  for img in input_images {
+    let png_bytes = img.encode_png()?;
+    input_image_sha256s.push(sha256_hex(&png_bytes));
+    input_pngs.push(png_bytes);
+  }
+
+  let canonical_obj = json!({
+    "adapter": node.uses,
+    "endpoint": endpoint,
+    "model": model,
+    "prompt_sha256": prompt_sha256,
+    "input_image_sha256s": input_image_sha256s,
+    "params": node.params,
+  });
+  let request_digest = sha256_hex(&canonical_json_bytes(&canonical_obj)?);
+
+  Ok(FrozenProviderRequest {
+    provider: "google".into(),
+    endpoint,
+    model,
+    prompt_text,
+    prompt_sha256,
+    input_pngs,
+    input_image_sha256s,
+    params: node.params.clone(),
+    request_digest,
+  })
 }
 
 /// Builds the Gemini `generateContent` JSON request body (pure function, fixture-testable).
@@ -46,18 +94,17 @@ pub fn build_request_payload(req: &FrozenProviderRequest) -> serde_json::Value {
   if let Some(size) = req.params.get("size").and_then(serde_json::Value::as_str) {
     image_config.insert("imageSize".into(), json!(size));
   }
-
-  if let Some(background) = req
-    .params
-    .get("background")
-    .and_then(serde_json::Value::as_str)
-  {
+  if let Some(background) = req.params.get("background").and_then(serde_json::Value::as_str) {
     image_config.insert("background".into(), json!(background.to_ascii_uppercase()));
   }
+
   let mut generation_config = serde_json::Map::new();
   generation_config.insert("responseModalities".into(), json!(["IMAGE"]));
   if !image_config.is_empty() {
-    generation_config.insert("imageConfig".into(), serde_json::Value::Object(image_config));
+    generation_config.insert(
+      "imageConfig".into(),
+      serde_json::Value::Object(image_config),
+    );
   }
   if let Some(seed) = req.params.get("seed").and_then(serde_json::Value::as_i64) {
     generation_config.insert("seed".into(), json!(seed));
@@ -147,22 +194,139 @@ pub fn parse_response_payload(
 }
 
 fn sanitize_error(raw: &str, explicit_key: Option<&str>) -> String {
-  let mut out = raw.to_string();
-  if let Some(key) = explicit_key
-    && !key.is_empty()
-  {
-    out = out.replace(key, "[REDACTED]");
-  }
-  if let Ok(key) = std::env::var(HUMAN_API_KEY_ENV)
-    && !key.is_empty()
-  {
-    out = out.replace(&key, "[REDACTED]");
+  let mut out = redact_secret(raw, explicit_key);
+  for env_name in ["ARTFLOW_HUMAN_GOOGLE_KEY", HUMAN_API_KEY_ENV] {
+    if let Ok(key) = std::env::var(env_name)
+      && !key.is_empty()
+    {
+      out = out.replace(&key, "[REDACTED]");
+    }
   }
   out
 }
 
+pub fn dispatch_google(
+  req: &FrozenProviderRequest,
+  secret: Option<&str>,
+) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
+  if endpoint_for_model(&req.model).as_deref().ok() != Some(req.endpoint.as_str()) {
+    return Err(ProviderDispatchError::LocalError(format!(
+      "Endpoint `{}` is not in the fixed Google allowlist",
+      req.endpoint
+    )));
+  }
+
+  let api_key = match secret {
+    Some(k) if !k.trim().is_empty() => k.trim().to_string(),
+    _ => std::env::var("ARTFLOW_HUMAN_GOOGLE_KEY")
+      .or_else(|_| std::env::var(HUMAN_API_KEY_ENV))
+      .map_err(|_| {
+        ProviderDispatchError::LocalError(format!(
+          "Missing Google API key. Pass `--secret google=<file>` (or set `ARTFLOW_HUMAN_GOOGLE_KEY` / `{HUMAN_API_KEY_ENV}`)."
+        ))
+      })?,
+  };
+  if api_key.trim().is_empty() {
+    return Err(ProviderDispatchError::LocalError(
+      "Google API key is empty".into(),
+    ));
+  }
+
+  let payload = build_request_payload(req);
+  let agent = ureq::Agent::config_builder()
+    .timeout_global(Some(std::time::Duration::from_secs(120)))
+    .http_status_as_error(false)
+    .build()
+    .new_agent();
+
+  let mut response = agent
+    .post(&req.endpoint)
+    .header("x-goog-api-key", api_key.trim())
+    .header("content-type", "application/json")
+    .send_json(&payload)
+    .map_err(|e| ProviderDispatchError::UnknownOutcome {
+      message: sanitize_error(
+        &format!("Transport error after dispatch (never auto-retried): {e}"),
+        Some(&api_key),
+      ),
+    })?;
+
+  let status = response.status().as_u16();
+  let raw_bytes = response
+    .body_mut()
+    .read_to_vec()
+    .map_err(|e| ProviderDispatchError::UnknownOutcome {
+      message: sanitize_error(
+        &format!("Failed reading Google response body after HTTP {status}: {e}"),
+        Some(&api_key),
+      ),
+    })?;
+
+  if !(200..300).contains(&status) {
+    let preview = String::from_utf8_lossy(&raw_bytes);
+    let snippet: String = preview.chars().take(600).collect();
+    return Err(ProviderDispatchError::Rejected {
+      message: sanitize_error(&format!("Google API HTTP {status}: {snippet}"), Some(&api_key)),
+      raw_response: Some(raw_bytes),
+    });
+  }
+
+  parse_response_payload(&raw_bytes)
+}
+
+pub struct GoogleImageNode;
+
+impl ProviderNode for GoogleImageNode {
+  fn descriptor(&self) -> NodeDescriptor {
+    NodeDescriptor {
+      type_id: GOOGLE_IMAGE_NODE_TYPE.into(),
+      title: "Google Image Generation (Paid)".into(),
+      category: "Provider".into(),
+      execution_class: ExecutionClass::Provider,
+      inputs: vec![
+        SocketSpec::required("prompt", ValueType::Text),
+        SocketSpec::required("images", ValueType::List(Box::new(ValueType::Image))),
+      ],
+      outputs: vec![SocketSpec::required("rgba", ValueType::Image)],
+    }
+  }
+
+  fn secret_name(&self) -> Option<&str> {
+    Some("google")
+  }
+
+  fn price_note(&self) -> String {
+    "Estimate unavailable offline; billed per Google Gemini image API pricing".into()
+  }
+
+  fn freeze_request(&self, ctx: &ProviderContext<'_>) -> Result<FrozenProviderRequest> {
+    let prompt_text = ctx.input("prompt")?.as_text()?.to_string();
+    let images: Vec<ImageData> = match ctx.input("images")? {
+      Value::List(items) => items
+        .iter()
+        .map(|v| Ok(v.as_image()?.clone()))
+        .collect::<Result<Vec<_>>>()?,
+      Value::Image(img) => vec![img.clone()],
+      other => {
+        return Err(ArtflowError::Other(format!(
+          "Expected image list for `images`, got {}",
+          other.value_type()
+        )));
+      }
+    };
+    freeze_google_request(ctx.node, prompt_text, &images)
+  }
+
+  fn dispatch(
+    &self,
+    req: &FrozenProviderRequest,
+    secret: Option<&str>,
+  ) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
+    dispatch_google(req, secret)
+  }
+}
+
 pub struct GoogleProvider {
-  /// Optional in-memory API key supplied exclusively by the interactive viewer/runner.
   explicit_api_key: Option<String>,
 }
 
@@ -195,81 +359,6 @@ impl ProviderAdapter for GoogleProvider {
     &self,
     req: &FrozenProviderRequest,
   ) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
-    if endpoint_for_model(&req.model).as_deref().ok() != Some(req.endpoint.as_str()) {
-      return Err(ProviderDispatchError::LocalError(format!(
-        "Endpoint `{}` is not in the fixed Google allowlist",
-        req.endpoint
-      )));
-    }
-    let api_key = self
-      .explicit_api_key
-      .as_deref()
-      .map(str::trim)
-      .filter(|k| !k.is_empty())
-      .map(str::to_string)
-      .or_else(|| {
-        std::env::var(HUMAN_API_KEY_ENV)
-          .ok()
-          .map(|k| k.trim().to_string())
-          .filter(|k| !k.is_empty())
-      })
-      .ok_or_else(|| {
-        ProviderDispatchError::LocalError(format!(
-          "Missing human-only Gemini credential (`{HUMAN_API_KEY_ENV}` or `--gemini-key-file`)."
-        ))
-      })?;
-
-    let payload = build_request_payload(req);
-    let config = ureq::Agent::config_builder()
-      .max_redirects(0)
-      .http_status_as_error(false)
-      .timeout_global(Some(std::time::Duration::from_secs(120)))
-      .build();
-    let agent: ureq::Agent = config.into();
-
-    let resp = agent
-      .post(&req.endpoint)
-      .header("x-goog-api-key", &api_key)
-      .header("content-type", "application/json")
-      .send_json(&payload)
-      .map_err(|e| ProviderDispatchError::UnknownOutcome {
-        message: sanitize_error(
-          &format!("Transport error after dispatch: {e}"),
-          Some(&api_key),
-        ),
-      })?;
-
-    let status = resp.status().as_u16();
-    let raw_bytes =
-      resp
-        .into_body()
-        .read_to_vec()
-        .map_err(|e| ProviderDispatchError::UnknownOutcome {
-          message: sanitize_error(
-            &format!("Failed reading response body (HTTP {status}): {e}"),
-            Some(&api_key),
-          ),
-        })?;
-
-    if !(200..300).contains(&status) {
-      let parsed_msg = serde_json::from_slice::<serde_json::Value>(&raw_bytes)
-        .ok()
-        .and_then(|v| {
-          v.get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-        })
-        .unwrap_or_else(|| format!("HTTP {status}"));
-      return Err(ProviderDispatchError::Rejected {
-        message: sanitize_error(
-          &format!("Google API HTTP {status}: {parsed_msg}"),
-          Some(&api_key),
-        ),
-        raw_response: Some(raw_bytes),
-      });
-    }
-
-    parse_response_payload(&raw_bytes)
+    dispatch_google(req, self.explicit_api_key.as_deref())
   }
 }

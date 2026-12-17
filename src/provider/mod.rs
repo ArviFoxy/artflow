@@ -1,11 +1,10 @@
 pub mod google;
+pub mod openai;
 
 use crate::error::{ArtflowError, Result};
-use crate::graph::{
-  ExecutionClass, LoadedProject, NodeDescriptor, NodeRegistry, ResolvedNode, SocketSpec,
-};
+use crate::graph::{LoadedProject, NodeDescriptor, NodePack, NodeRegistry, ResolvedNode};
 use crate::store::{AttemptOutcome, AttemptRecord, PrepRecord, Store};
-use crate::value::{ImageData, ValueType, canonical_json_bytes, sha256_hex};
+use crate::value::{ImageData, Value};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -14,20 +13,81 @@ use std::io::{self, IsTerminal, Write};
 use uuid::Uuid;
 
 pub const GOOGLE_IMAGE_NODE_TYPE: &str = "google.generate_image@1";
+pub const OPENAI_IMAGE_NODE_TYPE: &str = "openai.generate_image@1";
 pub const DEFAULT_HOURLY_CALL_LIMIT: usize = 30;
 
-pub fn register_provider_descriptors(registry: &mut NodeRegistry) {
-  registry.register_builtin_descriptor(NodeDescriptor {
-    type_id: GOOGLE_IMAGE_NODE_TYPE.into(),
-    title: "Nano Banana 3 (Paid)".into(),
-    category: "Provider".into(),
-    execution_class: ExecutionClass::Provider,
-    inputs: vec![
-      SocketSpec::required("prompt", ValueType::Text),
-      SocketSpec::required("images", ValueType::List(Box::new(ValueType::Image))),
-    ],
-    outputs: vec![SocketSpec::required("rgba", ValueType::Image)],
-  });
+/// In-memory named secrets owned exclusively by the engine / interactive viewer.
+#[derive(Debug, Clone, Default)]
+pub struct SecretStore {
+  secrets: BTreeMap<String, String>,
+}
+
+impl SecretStore {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn insert(&mut self, name: impl Into<String>, secret: impl Into<String>) {
+    self
+      .secrets
+      .insert(name.into().to_ascii_lowercase(), secret.into());
+  }
+
+  pub fn get(&self, name: &str) -> Option<&str> {
+    self.secrets.get(&name.to_ascii_lowercase()).map(String::as_str)
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.secrets.is_empty()
+  }
+
+  pub fn available_names(&self) -> Vec<String> {
+    self.secrets.keys().cloned().collect()
+  }
+
+  /// Resolves a secret from the in-memory store, optionally falling back to
+  /// `ARTFLOW_HUMAN_<NAME>_KEY` (and legacy `ARTFLOW_HUMAN_GEMINI_API_KEY` for `"google"`)
+  /// when running from an interactive human terminal.
+  pub fn resolve_with_env(&self, name: &str, allow_env: bool) -> Option<String> {
+    if let Some(val) = self.get(name) {
+      return Some(val.to_string());
+    }
+    if !allow_env {
+      return None;
+    }
+    let normalized = name.to_ascii_uppercase().replace('-', "_");
+    let primary_env = format!("ARTFLOW_HUMAN_{normalized}_KEY");
+    if let Ok(v) = std::env::var(&primary_env)
+      && !v.trim().is_empty()
+    {
+      return Some(v.trim().to_string());
+    }
+    if name.eq_ignore_ascii_case("google")
+      && let Ok(v) = std::env::var(google::HUMAN_API_KEY_ENV)
+      && !v.trim().is_empty()
+    {
+      return Some(v.trim().to_string());
+    }
+    None
+  }
+}
+
+/// Inputs passed to a `ProviderNode::freeze_request`.
+pub struct ProviderContext<'a> {
+  pub node: &'a ResolvedNode,
+  pub inputs: &'a BTreeMap<String, Value>,
+  pub params: &'a BTreeMap<String, serde_json::Value>,
+}
+
+impl<'a> ProviderContext<'a> {
+  pub fn input(&self, name: &str) -> Result<&'a Value> {
+    self.inputs.get(name).ok_or_else(|| {
+      ArtflowError::Other(format!(
+        "Provider node `{}` missing input socket `{name}`",
+        self.node.id
+      ))
+    })
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -41,59 +101,6 @@ pub struct FrozenProviderRequest {
   pub input_image_sha256s: Vec<String>,
   pub params: BTreeMap<String, serde_json::Value>,
   pub request_digest: String,
-}
-
-/// Computes the canonical provider request digest strictly from the exact bytes sent
-/// (adapter, endpoint, model, prompt bytes, ordered input PNG bytes, explicit params).
-/// Deliberately excludes secrets, transient headers, and upstream Rust source hashes.
-pub fn freeze_provider_request(
-  node: &ResolvedNode,
-  prompt_text: String,
-  input_images: &[ImageData],
-) -> Result<FrozenProviderRequest> {
-  if node.uses != GOOGLE_IMAGE_NODE_TYPE {
-    return Err(ArtflowError::PaidBlocked(format!(
-      "Unsupported provider node `{}`",
-      node.uses
-    )));
-  }
-  let model = node
-    .params
-    .get("model")
-    .and_then(serde_json::Value::as_str)
-    .ok_or_else(|| ArtflowError::PaidBlocked("An explicit Gemini model is required".into()))?
-    .to_string();
-  let endpoint = google::endpoint_for_model(&model)?;
-  let prompt_sha256 = sha256_hex(prompt_text.as_bytes());
-  let mut input_pngs = Vec::with_capacity(input_images.len());
-  let mut input_image_sha256s = Vec::with_capacity(input_images.len());
-  for img in input_images {
-    let png_bytes = img.encode_png()?;
-    input_image_sha256s.push(sha256_hex(&png_bytes));
-    input_pngs.push(png_bytes);
-  }
-
-  let canonical_obj = json!({
-    "adapter": node.uses,
-    "endpoint": endpoint,
-    "model": model,
-    "prompt_sha256": prompt_sha256,
-    "input_image_sha256s": input_image_sha256s,
-    "params": node.params,
-  });
-  let request_digest = sha256_hex(&canonical_json_bytes(&canonical_obj)?);
-
-  Ok(FrozenProviderRequest {
-    provider: "google".into(),
-    endpoint,
-    model,
-    prompt_text,
-    prompt_sha256,
-    input_pngs,
-    input_image_sha256s,
-    params: node.params.clone(),
-    request_digest,
-  })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,9 +123,82 @@ pub enum ProviderDispatchError {
   LocalError(String),
 }
 
+/// Capability-typed external provider node. The engine enforces preparation, confirmation,
+/// hourly limits, secret redaction, durable attempt archiving, and lockfile pinning.
+pub trait ProviderNode: Send + Sync {
+  fn descriptor(&self) -> NodeDescriptor;
+
+  /// Named secret key required to dispatch this provider (e.g. `"google"`, `"openai"`).
+  fn secret_name(&self) -> Option<&str> {
+    None
+  }
+
+  /// Human-readable pricing note displayed in preparation/confirmation prompts.
+  fn price_note(&self) -> String {
+    "Estimate unavailable offline; billed per provider API pricing".into()
+  }
+
+  /// Freezes canonical inputs and computes the deterministic `request_digest`.
+  fn freeze_request(&self, ctx: &ProviderContext<'_>) -> Result<FrozenProviderRequest>;
+
+  /// Dispatches one frozen request using an engine-provided secret.
+  fn dispatch(
+    &self,
+    req: &FrozenProviderRequest,
+    secret: Option<&str>,
+  ) -> std::result::Result<ProviderResponse, ProviderDispatchError>;
+
+  /// Decodes raw provider output bytes into `(output_socket_name, Value)`.
+  fn decode_output(&self, bytes: &[u8]) -> Result<(String, Value)> {
+    let img = ImageData::decode_png(bytes)?;
+    Ok(("rgba".into(), Value::Image(img)))
+  }
+}
+
+/// Backwards-compatible adapter trait for tests injecting mock dispatchers.
 pub trait ProviderAdapter: Send + Sync {
   fn name(&self) -> &str;
-  fn dispatch(&self, req: &FrozenProviderRequest) -> std::result::Result<ProviderResponse, ProviderDispatchError>;
+  fn dispatch(
+    &self,
+    req: &FrozenProviderRequest,
+  ) -> std::result::Result<ProviderResponse, ProviderDispatchError>;
+}
+
+/// Standard provider node pack (`google.generate_image@1` and `openai.generate_image@1`).
+pub struct StandardProviderPack;
+
+impl NodePack for StandardProviderPack {
+  fn id(&self) -> &'static str {
+    "providers"
+  }
+
+  fn register(&self, registry: &mut NodeRegistry) {
+    registry.register_provider(google::GoogleImageNode);
+    registry.register_provider(openai::OpenAiImageNode);
+  }
+}
+
+/// Redacts an active secret from error messages before persisting or displaying them.
+pub fn redact_secret(raw: &str, secret: Option<&str>) -> String {
+  let Some(key) = secret.filter(|s| !s.is_empty()) else {
+    return raw.to_string();
+  };
+  raw.replace(key, "[REDACTED]")
+}
+
+/// Convenience helper for tests/callers freezing a Google image request directly.
+pub fn freeze_provider_request(
+  node: &ResolvedNode,
+  prompt_text: String,
+  input_images: &[ImageData],
+) -> Result<FrozenProviderRequest> {
+  if node.uses != GOOGLE_IMAGE_NODE_TYPE {
+    return Err(ArtflowError::PaidBlocked(format!(
+      "Unsupported provider node `{}`",
+      node.uses
+    )));
+  }
+  google::freeze_google_request(node, prompt_text, input_images)
 }
 
 /// Interactive confirmation gate for real human CLI execution.
@@ -168,18 +248,22 @@ pub struct GenerateOptions {
   pub hourly_limit: usize,
 }
 
-/// Executes at most one prepared paid generation through `adapter`.
+/// Executes at most one prepared paid generation through `dispatch_fn`.
 /// Writes durable `Dispatched` intent BEFORE sending, archives raw bytes even on validation error,
-/// and records timeouts/crashes as `AttemptOutcome::Unknown`.
-pub fn dispatch_prepared_request(
+/// redacts any supplied secret from errors, and records timeouts/crashes as `AttemptOutcome::Unknown`.
+pub fn dispatch_prepared_with<F>(
   project: &LoadedProject,
   store: &Store,
   frozen: &FrozenProviderRequest,
   provenance: crate::store::GitProvenance,
   run_id: &str,
   opts: &GenerateOptions,
-  adapter: &dyn ProviderAdapter,
-) -> Result<AttemptRecord> {
+  secret_to_redact: Option<&str>,
+  dispatch_fn: F,
+) -> Result<AttemptRecord>
+where
+  F: FnOnce(&FrozenProviderRequest) -> std::result::Result<ProviderResponse, ProviderDispatchError>,
+{
   if !opts.allow_paid_generation {
     return Err(ArtflowError::PaidBlocked(
       "Missing explicit `--allow-paid-generation` flag".into(),
@@ -200,7 +284,6 @@ pub fn dispatch_prepared_request(
     )));
   }
 
-  // Revalidate current request digest matches the user's explicit --request digest.
   if frozen.request_digest != opts.expected_request_digest {
     return Err(ArtflowError::PaidBlocked(format!(
       "Current graph request digest `{}` does not match `--request {}`; run `artflow prepare` again",
@@ -208,10 +291,8 @@ pub fn dispatch_prepared_request(
     )));
   }
 
-  // Peek at open prep for interactive confirmation before consuming it.
   let open_preps = store.list_open_preps(None)?;
   let Some(preview_prep) = open_preps.iter().find(|p| p.prep_id == opts.prep_id) else {
-    // Delegate to consume_prep for consistent consumed/missing error messages.
     let _ = store.consume_prep(&opts.prep_id)?;
     unreachable!();
   };
@@ -231,10 +312,8 @@ pub fn dispatch_prepared_request(
     require_human_tty_confirmation(preview_prep)?;
   }
 
-  // Atomically consume the preparation so concurrent processes cannot double-spend.
   let prep = store.consume_prep(&opts.prep_id)?;
 
-  // Persist prompt and input images in CAS so this attempt is permanently explainable.
   let _ = store.put_blob(frozen.prompt_text.as_bytes())?;
   for png in &frozen.input_pngs {
     let _ = store.put_blob(png)?;
@@ -267,7 +346,6 @@ pub fn dispatch_prepared_request(
     error: None,
   };
 
-  // Write dispatch intent durably BEFORE any network call.
   store.save_attempt(&attempt)?;
   let _ = store.append_event(
     "attempt_dispatched",
@@ -281,14 +359,13 @@ pub fn dispatch_prepared_request(
     }),
   );
 
-  match adapter.dispatch(frozen) {
+  match dispatch_fn(frozen) {
     Ok(resp) => {
       let raw_sha = store.put_blob(&resp.raw_response_bytes)?;
       attempt.raw_response_blob_sha256 = Some(raw_sha);
       attempt.provider_request_id = resp.provider_request_id;
       attempt.returned_model = resp.returned_model;
 
-      // Always archive the raw returned bytes even if PNG decoding/validation fails.
       let out_sha = store.put_blob(&resp.png_bytes)?;
       attempt.output_png_sha256 = Some(out_sha.clone());
 
@@ -298,8 +375,9 @@ pub fn dispatch_prepared_request(
         }
         Err(e) => {
           attempt.outcome = AttemptOutcome::Rejected;
-          attempt.error = Some(format!(
-            "Provider returned invalid PNG (archived as {out_sha}): {e}"
+          attempt.error = Some(redact_secret(
+            &format!("Provider returned invalid PNG (archived as {out_sha}): {e}"),
+            secret_to_redact,
           ));
         }
       }
@@ -314,19 +392,19 @@ pub fn dispatch_prepared_request(
         attempt.raw_response_blob_sha256 = Some(store.put_blob(&raw)?);
       }
       attempt.outcome = AttemptOutcome::Rejected;
-      attempt.error = Some(message);
+      attempt.error = Some(redact_secret(&message, secret_to_redact));
       attempt.finalized_at = Some(Utc::now());
       store.save_attempt(&attempt)?;
     }
     Err(ProviderDispatchError::UnknownOutcome { message }) => {
       attempt.outcome = AttemptOutcome::Unknown;
-      attempt.error = Some(message);
+      attempt.error = Some(redact_secret(&message, secret_to_redact));
       attempt.finalized_at = Some(Utc::now());
       store.save_attempt(&attempt)?;
     }
     Err(ProviderDispatchError::LocalError(message)) => {
       attempt.outcome = AttemptOutcome::Failed;
-      attempt.error = Some(message);
+      attempt.error = Some(redact_secret(&message, secret_to_redact));
       attempt.finalized_at = Some(Utc::now());
       store.save_attempt(&attempt)?;
     }
@@ -346,4 +424,25 @@ pub fn dispatch_prepared_request(
   );
 
   Ok(attempt)
+}
+
+pub fn dispatch_prepared_request(
+  project: &LoadedProject,
+  store: &Store,
+  frozen: &FrozenProviderRequest,
+  provenance: crate::store::GitProvenance,
+  run_id: &str,
+  opts: &GenerateOptions,
+  adapter: &dyn ProviderAdapter,
+) -> Result<AttemptRecord> {
+  dispatch_prepared_with(
+    project,
+    store,
+    frozen,
+    provenance,
+    run_id,
+    opts,
+    None,
+    |req| adapter.dispatch(req),
+  )
 }

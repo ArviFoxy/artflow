@@ -1,24 +1,21 @@
 use crate::error::{ArtflowError, Result};
 use crate::graph::{
-  ExecutionClass, LoadedProject, NodeContext, NodeRegistry, ResolvedNode,
-  parse_target_selector,
+  ExecutionClass, LoadedFile, LoadedProject, LoaderContext, NodeContext, NodeRegistry,
+  ResolvedNode, parse_target_selector,
 };
 use crate::lockfile::{
   PinnedEntry, load_lockfile, read_verified_original, save_lockfile,
 };
 use crate::nodes::image_ops::{ImageDiffResult, compute_image_diff};
-use crate::nodes::loaders::execute_loader;
 use crate::provider::{
   DEFAULT_HOURLY_CALL_LIMIT, FrozenProviderRequest, GenerateOptions, ProviderAdapter,
-  dispatch_prepared_request, freeze_provider_request,
+  ProviderContext, ProviderNode, SecretStore, dispatch_prepared_with,
 };
 use crate::store::{
   AttemptOutcome, AttemptRecord, CachedWorkEntry, DirtyFileDiff, GitProvenance, NodeRunRecord,
   NodeStatus, PrepRecord, RunRecord, Store,
 };
-use crate::value::{
-  ImageData, StoredValueMeta, Value, canonical_json_bytes, sha256_hex,
-};
+use crate::value::{ImageData, StoredValueMeta, Value, canonical_json_bytes, sha256_hex};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -60,17 +57,34 @@ pub struct RunDiffReport {
   pub diff_sheet_path: Option<String>,
 }
 
-fn clean_display_path(p: &Path) -> String {
-  let s = p.to_string_lossy().replace('\\', "/");
-  s.strip_prefix("//?/").unwrap_or(&s).to_string()
+/// Strips Windows `\\?\` verbatim prefix and normalizes slashes for readable provenance/output paths.
+pub fn clean_display_path(path: &Path) -> String {
+  let s = path.to_string_lossy();
+  let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+  stripped.replace('\\', "/")
 }
 
-/// Captures Git worktree, branch, commit, dirty file diffs, and NODE CODE CHANGED detection.
-pub fn collect_git_provenance(repo_root: &Path) -> GitProvenance {
+fn matches_code_path(rel_path: &str, code_paths: &[String], manifest_rel: &str) -> bool {
+  if !code_paths.is_empty() {
+    return code_paths.iter().any(|cp| {
+      rel_path == cp || rel_path.starts_with(&format!("{cp}/"))
+    });
+  }
+  let in_manifest_dir = manifest_rel.is_empty()
+    || rel_path == manifest_rel
+    || rel_path.starts_with(&format!("{manifest_rel}/"));
+  in_manifest_dir
+    && (rel_path.ends_with(".rs")
+      || rel_path.ends_with("Cargo.toml")
+      || rel_path.ends_with("Cargo.lock"))
+}
+
+/// Captures git branch, commit, dirty files, and whether declared code paths have uncommitted edits.
+pub fn collect_git_provenance(project: &LoadedProject) -> GitProvenance {
+  let repo_root = &project.repo_root;
   let run_git_raw = |args: &[&str]| -> Option<String> {
     let out = Command::new("git")
-      .arg("-C")
-      .arg(repo_root)
+      .current_dir(repo_root)
       .args(args)
       .output()
       .ok()?;
@@ -88,6 +102,13 @@ pub fn collect_git_provenance(repo_root: &Path) -> GitProvenance {
   let commit = run_git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "uncommitted".into());
   let porcelain = run_git_raw(&["status", "--porcelain"]).unwrap_or_default();
 
+  let manifest_rel = project
+    .manifest_dir
+    .strip_prefix(repo_root)
+    .ok()
+    .map(|p| p.to_string_lossy().replace('\\', "/"))
+    .unwrap_or_default();
+
   let mut dirty_files = Vec::new();
   let mut node_code_changed = false;
 
@@ -96,14 +117,16 @@ pub fn collect_git_provenance(repo_root: &Path) -> GitProvenance {
       continue;
     }
     let status = line[..2].trim().to_string();
-    let rel_path = line[3..].trim().trim_matches('"').replace('\\', "/");
-    if rel_path.starts_with(".artflow/") {
+    let rel_path = line[3..]
+      .trim()
+      .trim_matches('"')
+      .replace('\\', "/")
+      .trim_end_matches('/')
+      .to_string();
+    if rel_path.starts_with(".artflow/") || rel_path == ".artflow" {
       continue;
     }
-    if rel_path.starts_with("pipelines/nodes/")
-      || rel_path.starts_with("pipelines/cli/")
-      || rel_path.starts_with("artflow/src/")
-    {
+    if matches_code_path(&rel_path, &project.code_paths, &manifest_rel) {
       node_code_changed = true;
     }
     let diff_excerpt = if rel_path.ends_with(".yml")
@@ -139,7 +162,7 @@ pub fn collect_git_provenance(repo_root: &Path) -> GitProvenance {
 
 /// Stable SHA-256 of the running executable, used ONLY for local disposable work keys
 /// so recompiling Rust node code invalidates stale local caches automatically while repeated
-/// builds with the same binary (even on a dirty worktree) hit cache cleanly.
+/// builds with the same binary hit cache cleanly.
 /// Never included in paid provider request digests or `artflow.lock`.
 fn current_exe_fingerprint() -> &'static str {
   static FP: OnceLock<String> = OnceLock::new();
@@ -170,6 +193,50 @@ pub(crate) fn compute_local_work_key(
     "loader_digest": loader_digest,
   });
   Ok(sha256_hex(&canonical_json_bytes(&obj)?))
+}
+
+/// Executes a registered `LoaderNode` by reading all statically declared files
+/// (`resolved_files` / `resolved_file`), verifying none are unresolved LFS pointers,
+/// and invoking `LoaderNode::load` with no raw filesystem handles.
+pub(crate) fn execute_loader_node(
+  node: &ResolvedNode,
+  registry: &NodeRegistry,
+) -> Result<(crate::graph::NodeOutput, String)> {
+  let loader = registry.loader_node(&node.uses).ok_or_else(|| {
+    ArtflowError::Other(format!("Missing loader node implementation `{}`", node.uses))
+  })?;
+
+  let paths: Vec<&PathBuf> = if !node.resolved_files.is_empty() {
+    node.resolved_files.iter().collect()
+  } else if let Some(path) = &node.resolved_file {
+    vec![path]
+  } else {
+    return Err(ArtflowError::Other(format!(
+      "Loader node `{}` has no resolved files",
+      node.id
+    )));
+  };
+
+  let mut files = Vec::with_capacity(paths.len());
+  for (idx, path) in paths.iter().enumerate() {
+    let bytes = fs::read(path).map_err(|e| ArtflowError::io(path, e))?;
+    crate::graph::check_not_lfs_pointer(path, &bytes)?;
+    let sha256 = sha256_hex(&bytes);
+    let rel = node
+      .display_files
+      .get(idx)
+      .cloned()
+      .or_else(|| node.display_file.clone())
+      .unwrap_or_else(|| clean_display_path(path));
+    files.push(LoadedFile { rel, bytes, sha256 });
+  }
+
+  let ctx = LoaderContext {
+    node_id: &node.id,
+    files: &files,
+    params: &node.params,
+  };
+  loader.load(&ctx)
 }
 
 fn primary_preview_png(outputs: &BTreeMap<String, StoredValueMeta>) -> Option<String> {
@@ -229,6 +296,7 @@ fn diff_reasons_against_previous(
 /// Computes a pure offline dry-run plan for `<pipeline>:<target>` without running heavy nodes or network calls.
 pub fn plan_target(
   project: &LoadedProject,
+  registry: &NodeRegistry,
   store: &Store,
   selector: &str,
 ) -> Result<PlanReport> {
@@ -239,7 +307,7 @@ pub fn plan_target(
     .ok_or_else(|| ArtflowError::Other(format!("Pipeline `{pipeline_id}` not found")))?;
   let (target, ordered) = pipeline.ancestors_for_target(target_name)?;
   let preview = pipeline.nodes[&target.node].preview_only;
-  let provenance = collect_git_provenance(&project.repo_root);
+  let provenance = collect_git_provenance(project);
   let prev_run = store.latest_run(pipeline_id, Some(target_name))?;
   let lock = load_lockfile(pipeline)?;
 
@@ -261,7 +329,7 @@ pub fn plan_target(
 
     match node.execution_class {
       ExecutionClass::Loader => {
-        let (out, loader_digest) = execute_loader(node)?;
+        let (out, loader_digest) = execute_loader_node(node, registry)?;
         let wk = compute_local_work_key(node, &BTreeMap::new(), Some(&loader_digest))?;
         let cached = store.get_work(&wk)?.is_some();
         let reasons = diff_reasons_against_previous(
@@ -271,7 +339,12 @@ pub fn plan_target(
           &changed_up,
           false,
         );
-        if !cached || prev_run.as_ref().and_then(|r| r.nodes.get(node_id)).is_some_and(|p| p.work_key != wk) {
+        if !cached
+          || prev_run
+            .as_ref()
+            .and_then(|r| r.nodes.get(node_id))
+            .is_some_and(|p| p.work_key != wk)
+        {
           dirty_nodes.insert(node_id.clone());
         }
         for (sock, val) in out.values {
@@ -428,7 +501,11 @@ enum Replay<'a> {
   Pinned(&'a PinnedEntry),
 }
 
-// Multiple attempts may share an exact request but contain different image bytes.
+enum DispatchBackend<'a> {
+  Secrets(&'a SecretStore, bool),
+  Adapter(&'a dyn ProviderAdapter),
+}
+
 fn latest_preview<'a>(
   archive: &'a [AttemptRecord],
   project: &str,
@@ -439,12 +516,74 @@ fn latest_preview<'a>(
   archive
     .iter()
     .filter(|a| {
-      a.project_id == project && a.provenance.worktree == worktree && a.node_id == node
-        && a.request_digest == digest && a.outcome == AttemptOutcome::Succeeded
+      a.project_id == project
+        && a.provenance.worktree == worktree
+        && a.node_id == node
+        && a.request_digest == digest
+        && a.outcome == AttemptOutcome::Succeeded
     })
     .filter_map(|a| Some((a, a.output_png_sha256.as_deref()?)))
     .max_by_key(|(a, _)| (a.dispatched_at, &a.attempt_id))
-    .map(|(a, sha)| Replay::Archived { attempt: &a.attempt_id, sha })
+    .map(|(a, sha)| Replay::Archived {
+      attempt: &a.attempt_id,
+      sha,
+    })
+}
+
+fn gather_node_inputs(
+  node: &ResolvedNode,
+  live_values: &BTreeMap<(String, String), Value>,
+) -> Result<BTreeMap<String, Value>> {
+  let mut resolved_inputs = BTreeMap::new();
+  for (sock, refs) in &node.bindings {
+    let sock_spec = node
+      .inputs
+      .iter()
+      .find(|s| &s.name == sock)
+      .ok_or_else(|| ArtflowError::Other(format!("Missing validated socket `{sock}`")))?;
+    let mut vals = Vec::with_capacity(refs.len());
+    for r in refs {
+      let val = live_values
+        .get(&(r.node.clone(), r.socket.clone()))
+        .ok_or_else(|| {
+          ArtflowError::Other(format!(
+            "Missing evaluated input `{}.{}` for node `{}`",
+            r.node, r.socket, node.id
+          ))
+        })?;
+      vals.push(val.clone());
+    }
+    let val = if matches!(sock_spec.value_type, crate::value::ValueType::List(_))
+      && (refs.len() != 1 || !matches!(vals.first(), Some(Value::List(_))))
+    {
+      Value::List(vals)
+    } else {
+      vals
+        .into_iter()
+        .next()
+        .ok_or_else(|| ArtflowError::Other(format!("Empty binding for socket `{sock}`")))?
+    };
+    resolved_inputs.insert(sock.clone(), val);
+  }
+  Ok(resolved_inputs)
+}
+
+fn freeze_provider_from_live<'a>(
+  node: &ResolvedNode,
+  registry: &'a NodeRegistry,
+  live_values: &BTreeMap<(String, String), Value>,
+) -> Result<(FrozenProviderRequest, &'a dyn ProviderNode)> {
+  let provider = registry.provider_node(&node.uses).ok_or_else(|| {
+    ArtflowError::PaidBlocked(format!("Unsupported provider node `{}`", node.uses))
+  })?;
+  let resolved_inputs = gather_node_inputs(node, live_values)?;
+  let ctx = ProviderContext {
+    node,
+    inputs: &resolved_inputs,
+    params: &node.params,
+  };
+  let frozen = provider.freeze_request(&ctx)?;
+  Ok((frozen, provider.as_ref()))
 }
 
 fn execute_graph(
@@ -454,7 +593,7 @@ fn execute_graph(
   selector: &str,
   opts: &BuildOptions,
   selected: Option<&str>,
-  dispatch: Option<(&GenerateOptions, &dyn ProviderAdapter)>,
+  dispatch: Option<(&GenerateOptions, DispatchBackend<'_>)>,
 ) -> Result<(
   RunRecord,
   BTreeMap<(String, String), Value>,
@@ -483,7 +622,7 @@ fn execute_graph(
     } else {
       pipeline.ancestors_for_target(target_name)?
     };
-  let provenance = collect_git_provenance(&project.repo_root);
+  let provenance = collect_git_provenance(project);
   let prev_run = store.latest_run(pipeline_id, Some(target_name))?;
   let lock = load_lockfile(pipeline)?;
 
@@ -523,7 +662,6 @@ fn execute_graph(
     let force_run = opts.no_cache || selected == Some(node_id.as_str());
     let t0 = Instant::now();
 
-    // Check if any direct upstream failed or was blocked.
     let blocked_by: Vec<String> = node
       .bindings
       .values()
@@ -550,7 +688,8 @@ fn execute_graph(
         outputs: BTreeMap::new(),
         preview_png_sha256: None,
         metrics: BTreeMap::new(),
-        diagnostics: blocked_by.iter()
+        diagnostics: blocked_by
+          .iter()
           .flat_map(|id| &node_records[id].diagnostics)
           .filter(|d| d.code == "PREVIEW_UNAVAILABLE")
           .cloned()
@@ -587,7 +726,7 @@ fn execute_graph(
       .collect();
 
     match node.execution_class {
-      ExecutionClass::Loader => match execute_loader(node) {
+      ExecutionClass::Loader => match execute_loader_node(node, registry) {
         Ok((out, loader_digest)) => {
           let wk = compute_local_work_key(node, &BTreeMap::new(), Some(&loader_digest))?;
           let reasons =
@@ -678,30 +817,15 @@ fn execute_graph(
       },
       ExecutionClass::Local => {
         let mut input_digests = BTreeMap::new();
-        let mut resolved_inputs = BTreeMap::new();
         for (sock, refs) in &node.bindings {
-          let sock_spec = node
-            .inputs
-            .iter()
-            .find(|s| &s.name == sock)
-            .expect("validated socket");
           let mut digs = Vec::with_capacity(refs.len());
-          let mut vals = Vec::with_capacity(refs.len());
           for r in refs {
             let meta = &live_metas[&(r.node.clone(), r.socket.clone())];
             digs.push(meta.content_digest()?);
-            vals.push(live_values[&(r.node.clone(), r.socket.clone())].clone());
           }
           input_digests.insert(sock.clone(), digs);
-          let val = if matches!(sock_spec.value_type, crate::value::ValueType::List(_))
-            && (refs.len() != 1 || !matches!(vals.first(), Some(Value::List(_))))
-          {
-            Value::List(vals)
-          } else {
-            vals.into_iter().next().unwrap()
-          };
-          resolved_inputs.insert(sock.clone(), val);
         }
+        let resolved_inputs = gather_node_inputs(node, &live_values)?;
 
         let wk = compute_local_work_key(node, &input_digests, None)?;
         let reasons = diff_reasons_against_previous(
@@ -837,20 +961,26 @@ fn execute_graph(
         }
       }
       ExecutionClass::Provider => {
-        let frozen = freeze_provider_from_live(node, &live_values)?;
+        let (frozen, provider_impl) = freeze_provider_from_live(node, registry, &live_values)?;
         let replay = latest_preview(
           &archive,
           &project.manifest.project_id,
           &provenance.worktree,
           node_id,
           &frozen.request_digest,
-        ).or_else(|| {
-          lock.pins.values()
+        )
+        .or_else(|| {
+          lock
+            .pins
+            .values()
             .find(|p| p.node == *node_id && p.request_digest == frozen.request_digest)
             .map(Replay::Pinned)
         });
 
-        if let Some((options, adapter)) = dispatch.filter(|_| selected == Some(node_id.as_str())) {
+        if let Some((options, backend)) = dispatch
+          .as_ref()
+          .filter(|_| selected == Some(node_id.as_str()))
+        {
           if frozen.request_digest != options.expected_request_digest {
             let _ = store.append_event(
               "node_finished",
@@ -863,32 +993,44 @@ fn execute_graph(
               "The inputs changed. Review the updated request before confirming.".into(),
             ));
           }
-          let att = dispatch_prepared_request(
-            project,
-            store,
-            &frozen,
-            provenance.clone(),
-            &run_id,
-            options,
-            adapter,
-          )?;
+          let att = match backend {
+            DispatchBackend::Secrets(secrets, allow_env) => {
+              let secret = provider_impl
+                .secret_name()
+                .and_then(|name| secrets.resolve_with_env(name, *allow_env));
+              dispatch_prepared_with(
+                project,
+                store,
+                &frozen,
+                provenance.clone(),
+                &run_id,
+                options,
+                secret.as_deref(),
+                |req| provider_impl.dispatch(req, secret.as_deref()),
+              )?
+            }
+            DispatchBackend::Adapter(adapter) => dispatch_prepared_with(
+              project,
+              store,
+              &frozen,
+              provenance.clone(),
+              &run_id,
+              options,
+              None,
+              |req| adapter.dispatch(req),
+            )?,
+          };
           let mut outputs = BTreeMap::new();
           let mut preview = None;
           let status = if att.outcome == AttemptOutcome::Succeeded {
             if let Some(h) = &att.output_png_sha256 {
               let bytes = store.get_blob(h)?;
-              let img = ImageData::decode_png(&bytes)?;
-              let meta = StoredValueMeta::Image {
-                png_sha256: h.clone(),
-                width: img.width,
-                height: img.height,
-                color_space: img.color_space,
-                alpha: img.alpha,
-              };
-              live_values.insert((node_id.clone(), "rgba".into()), Value::Image(img));
-              live_metas.insert((node_id.clone(), "rgba".into()), meta.clone());
-              outputs.insert("rgba".into(), meta);
-              preview = Some(h.clone());
+              let (out_sock, val) = provider_impl.decode_output(&bytes)?;
+              let meta = store.store_value(&val)?;
+              live_values.insert((node_id.clone(), out_sock.clone()), val);
+              live_metas.insert((node_id.clone(), out_sock.clone()), meta.clone());
+              outputs.insert(out_sock, meta);
+              preview = primary_preview_png(&outputs).or_else(|| Some(h.clone()));
             }
             NodeStatus::Succeeded
           } else {
@@ -950,10 +1092,14 @@ fn execute_graph(
           );
         } else if let Some(replay) = replay {
           let mut metrics = BTreeMap::new();
-          let (png_bytes, status, reason) = match replay {
+          let (raw_bytes, status, reason) = match replay {
             Replay::Archived { attempt, sha } => {
               metrics.insert("preview_attempt".into(), json!(attempt));
-              (store.get_blob(sha)?, NodeStatus::Cached, format!("preview from archived attempt {attempt}"))
+              (
+                store.get_blob(sha)?,
+                NodeStatus::Cached,
+                format!("preview from archived attempt {attempt}"),
+              )
             }
             Replay::Pinned(pin) => {
               metrics.insert("pinned_attempt".into(), json!(pin.attempt_id));
@@ -965,19 +1111,13 @@ fn execute_graph(
               )
             }
           };
-          let img = ImageData::decode_png(&png_bytes)?;
-          let blob_sha = store.put_blob(&png_bytes)?;
-          let meta = StoredValueMeta::Image {
-            png_sha256: blob_sha.clone(),
-            width: img.width,
-            height: img.height,
-            color_space: img.color_space,
-            alpha: img.alpha,
-          };
-          live_values.insert((node_id.clone(), "rgba".into()), Value::Image(img));
-          live_metas.insert((node_id.clone(), "rgba".into()), meta.clone());
+          let (out_sock, val) = provider_impl.decode_output(&raw_bytes)?;
+          let meta = store.store_value(&val)?;
+          live_values.insert((node_id.clone(), out_sock.clone()), val);
+          live_metas.insert((node_id.clone(), out_sock.clone()), meta.clone());
           let mut outputs = BTreeMap::new();
-          outputs.insert("rgba".into(), meta);
+          outputs.insert(out_sock, meta);
+          let preview_sha = primary_preview_png(&outputs);
           let rec = NodeRunRecord {
             node_id: node_id.clone(),
             uses: node.uses.clone(),
@@ -987,7 +1127,7 @@ fn execute_graph(
             change_reasons: vec![reason],
             elapsed_ms: t0.elapsed().as_millis() as u64,
             outputs,
-            preview_png_sha256: Some(blob_sha.clone()),
+            preview_png_sha256: preview_sha.clone(),
             metrics,
             diagnostics: vec![],
             error: None,
@@ -997,11 +1137,10 @@ fn execute_graph(
             pipeline_id,
             Some(&run_id),
             Some(node_id),
-            json!({ "status": rec.status, "preview_png_sha256": blob_sha }),
+            json!({ "status": rec.status, "preview_png_sha256": preview_sha }),
           );
           node_records.insert(node_id.clone(), rec);
         } else {
-          // Never send a paid request during `build`. Report a clear blocked state.
           failed_or_blocked = true;
           overall_status = "blocked".into();
           let existing = store.attempts_matching_request(&frozen.request_digest)?;
@@ -1026,21 +1165,34 @@ fn execute_graph(
           };
           let mut metrics = BTreeMap::new();
           metrics.insert("matching_archived_attempts".into(), json!(existing.len()));
-          metrics.insert("input_image_count".into(), json!(frozen.input_image_sha256s.len()));
+          metrics.insert(
+            "input_image_count".into(),
+            json!(frozen.input_image_sha256s.len()),
+          );
           let rec = NodeRunRecord {
             node_id: node_id.clone(),
             uses: node.uses.clone(),
             status: NodeStatus::Blocked,
             work_key: frozen.request_digest.clone(),
             request_digest: Some(frozen.request_digest),
-            change_reasons: vec![if preview { "awaiting a matching image" } else { "awaiting pinned paid output" }.into()],
+            change_reasons: vec![if preview {
+              "awaiting a matching image"
+            } else {
+              "awaiting pinned paid output"
+            }
+            .into()],
             elapsed_ms: t0.elapsed().as_millis() as u64,
             outputs: BTreeMap::new(),
             preview_png_sha256: None,
             metrics,
             diagnostics: vec![crate::graph::Diagnostic {
               severity: "warning".into(),
-              code: if preview { "PREVIEW_UNAVAILABLE" } else { "PAID_UNPINNED" }.into(),
+              code: if preview {
+                "PREVIEW_UNAVAILABLE"
+              } else {
+                "PAID_UNPINNED"
+              }
+              .into(),
               message: hint,
             }],
             error: None,
@@ -1062,20 +1214,18 @@ fn execute_graph(
     .get(&(target_ref.node.clone(), target_ref.socket.clone()))
     .cloned();
 
-  // Materialize preview PNG into gitignored `<worktree>/.artflow/out/` for AI/human direct inspection.
+  // Materialize preview artifact into gitignored `<worktree>/.artflow/out/`.
   let mut materialized_outputs = BTreeMap::new();
   if opts.materialize && !failed_or_blocked {
-    if let Some(StoredValueMeta::Image { png_sha256, .. }) = &target_output {
+    if let Some(meta) = &target_output {
       let safe_target = target_name.replace([':', '/', '\\', '.'], "_");
       let out_dir = project.repo_root.join(".artflow").join("out");
-      fs::create_dir_all(&out_dir).map_err(|e| ArtflowError::io(&out_dir, e))?;
-      let out_path = out_dir.join(format!("{pipeline_id}_{safe_target}.png"));
-      let png_bytes = store.get_blob(png_sha256)?;
-      Store::write_atomic(&out_path, &png_bytes, false)?;
-      materialized_outputs.insert(
-        selector.to_string(),
-        clean_display_path(&out_path),
-      );
+      if let Some((ext, bytes)) = materialize_output_bytes(store, meta)? {
+        fs::create_dir_all(&out_dir).map_err(|e| ArtflowError::io(&out_dir, e))?;
+        let out_path = out_dir.join(format!("{pipeline_id}_{safe_target}.{ext}"));
+        Store::write_atomic(&out_path, &bytes, false)?;
+        materialized_outputs.insert(selector.to_string(), clean_display_path(&out_path));
+      }
     }
   }
 
@@ -1109,47 +1259,50 @@ fn execute_graph(
   Ok((run, live_values, paid_attempt))
 }
 
-fn freeze_provider_from_live(
-  node: &ResolvedNode,
-  live_values: &BTreeMap<(String, String), Value>,
-) -> Result<FrozenProviderRequest> {
-  let prompt_ref = node
-    .bindings
-    .get("prompt")
-    .and_then(|v| v.first())
-    .ok_or_else(|| ArtflowError::Other(format!("Provider node `{}` missing `prompt` binding", node.id)))?;
-  let prompt_text = live_values
-    .get(&(prompt_ref.node.clone(), prompt_ref.socket.clone()))
-    .ok_or_else(|| ArtflowError::Other("Missing evaluated prompt value".into()))?
-    .as_text()?
-    .to_string();
-
-  let img_refs = node
-    .bindings
-    .get("images")
-    .ok_or_else(|| ArtflowError::Other(format!("Provider node `{}` missing `images` binding", node.id)))?;
-  let mut images = Vec::with_capacity(img_refs.len());
-  for r in img_refs {
-    match live_values.get(&(r.node.clone(), r.socket.clone())) {
-      Some(Value::Image(img)) => images.push(img.clone()),
-      Some(Value::List(items)) => {
-        for item in items {
-          images.push(item.as_image()?.clone());
-        }
-      }
-      _ => {
-        return Err(ArtflowError::Other(format!(
-          "Missing evaluated image `{}.{}` for provider node `{}`",
-          r.node, r.socket, node.id
-        )));
-      }
+fn materialize_output_bytes(
+  store: &Store,
+  meta: &StoredValueMeta,
+) -> Result<Option<(String, Vec<u8>)>> {
+  match meta {
+    StoredValueMeta::Image { png_sha256, .. } => Ok(Some(("png".into(), store.get_blob(png_sha256)?))),
+    StoredValueMeta::Asset {
+      blob_sha256,
+      extension,
+      ..
+    } => {
+      let ext = if extension.is_empty() {
+        "bin".into()
+      } else {
+        extension.trim_start_matches('.').to_string()
+      };
+      Ok(Some((ext, store.get_blob(blob_sha256)?)))
     }
+    _ => Ok(None),
   }
-  freeze_provider_request(node, prompt_text, &images)
+}
+
+fn exportable_output_bytes(store: &Store, meta: &StoredValueMeta) -> Result<(String, Vec<u8>)> {
+  match meta {
+    StoredValueMeta::Image { png_sha256, .. } => {
+      Ok((png_sha256.clone(), store.get_blob(png_sha256)?))
+    }
+    StoredValueMeta::Asset { blob_sha256, .. } => {
+      Ok((blob_sha256.clone(), store.get_blob(blob_sha256)?))
+    }
+    StoredValueMeta::Text { blob_sha256, .. } => {
+      Ok((blob_sha256.clone(), store.get_blob(blob_sha256)?))
+    }
+    StoredValueMeta::Params { json_sha256 } => {
+      Ok((json_sha256.clone(), store.get_blob(json_sha256)?))
+    }
+    _ => Err(ArtflowError::Verification(
+      "Export target did not produce an exportable artifact (image, asset, text, or params)".into(),
+    )),
+  }
 }
 
 /// Runs local dependencies of a provider target, freezes the exact payload, saves a preparation,
-/// and emits a `prep_created` event so the UI shows a "Ready to generate" card. Zero network calls.
+/// and emits a `prep_created` event. Zero network calls.
 pub fn prepare_paid_target(
   project: &LoadedProject,
   registry: &NodeRegistry,
@@ -1181,7 +1334,6 @@ pub fn prepare_paid_target(
     },
   )?;
 
-  // Ensure all local ancestors succeeded.
   for (id, rec) in &run.nodes {
     if id != &target_node.id && rec.status == NodeStatus::Failed {
       return Err(ArtflowError::Other(format!(
@@ -1191,8 +1343,8 @@ pub fn prepare_paid_target(
     }
   }
 
-  let frozen = freeze_provider_from_live(target_node, &live_values)?;
-  let prep = record_preparation(store, &run, target_node, &frozen)?;
+  let (frozen, provider_impl) = freeze_provider_from_live(target_node, registry, &live_values)?;
+  let prep = record_preparation(store, &run, target_node, &frozen, &provider_impl.price_note())?;
   Ok((prep, frozen))
 }
 
@@ -1201,10 +1353,10 @@ fn record_preparation(
   run: &RunRecord,
   target_node: &ResolvedNode,
   frozen: &FrozenProviderRequest,
+  price_note: &str,
 ) -> Result<PrepRecord> {
   let pipeline_id = &run.pipeline_id;
   let target_name = &run.target;
-  // Store prompt and every input PNG in CAS so the UI can display thumbnails on the prep card.
   let _ = store.put_blob(frozen.prompt_text.as_bytes())?;
   for png in &frozen.input_pngs {
     let _ = store.put_blob(png)?;
@@ -1242,7 +1394,7 @@ fn record_preparation(
     input_image_sha256s: frozen.input_image_sha256s.clone(),
     params: frozen.params.clone(),
     matching_attempts,
-    price_note: "Estimate unavailable offline; billed per Google Gemini image API pricing".into(),
+    price_note: price_note.to_string(),
     run_id: run.run_id.clone(),
   };
 
@@ -1262,7 +1414,56 @@ fn record_preparation(
   Ok(prep)
 }
 
-/// Executes a single prepared paid generation with all guardrails enforced.
+/// Executes a single prepared paid generation with all guardrails enforced using the registered `ProviderNode`.
+pub fn generate_paid_target_with_secrets(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+  selector: &str,
+  opts: &GenerateOptions,
+  secrets: &SecretStore,
+  allow_env_secrets: bool,
+) -> Result<AttemptRecord> {
+  let (pipeline_id, target_name) = parse_target_selector(selector)?;
+  let pipeline = project
+    .pipelines
+    .get(pipeline_id)
+    .ok_or_else(|| ArtflowError::Other(format!("Pipeline `{pipeline_id}` not found")))?;
+  let (target_ref, _) = pipeline.ancestors_for_target(target_name)?;
+  let target_node = &pipeline.nodes[&target_ref.node];
+  if target_node.execution_class != ExecutionClass::Provider {
+    return Err(ArtflowError::PaidBlocked(format!(
+      "Target `{selector}` is not a paid provider node"
+    )));
+  }
+
+  let (run, live_values) = build_target(
+    project,
+    registry,
+    store,
+    selector,
+    &BuildOptions {
+      no_cache: false,
+      materialize: false,
+    },
+  )?;
+  let (frozen, provider_impl) = freeze_provider_from_live(target_node, registry, &live_values)?;
+  let secret = provider_impl
+    .secret_name()
+    .and_then(|name| secrets.resolve_with_env(name, allow_env_secrets));
+  dispatch_prepared_with(
+    project,
+    store,
+    &frozen,
+    run.provenance,
+    &run.run_id,
+    opts,
+    secret.as_deref(),
+    |req| provider_impl.dispatch(req, secret.as_deref()),
+  )
+}
+
+/// Executes a single prepared paid generation through an explicit `ProviderAdapter` (for tests).
 pub fn generate_paid_target(
   project: &LoadedProject,
   registry: &NodeRegistry,
@@ -1294,20 +1495,21 @@ pub fn generate_paid_target(
       materialize: false,
     },
   )?;
-  let frozen = freeze_provider_from_live(target_node, &live_values)?;
-  dispatch_prepared_request(
+  let (frozen, _) = freeze_provider_from_live(target_node, registry, &live_values)?;
+  dispatch_prepared_with(
     project,
     store,
     &frozen,
     run.provenance,
     &run.run_id,
     opts,
-    adapter,
+    None,
+    |req| adapter.dispatch(req),
   )
 }
 
-/// Pins a succeeded archived attempt into `pipelines/<name>/artflow.lock` and copies its
-/// original PNG into `pipelines/<name>/originals/<sha256>.png`.
+/// Pins a succeeded archived attempt into `<pipeline-dir>/artflow.lock` and copies its
+/// original artifact into `<pipeline-dir>/originals/<sha256>.png`.
 /// Requires clean committed inputs whose current upstream request digest matches the attempt.
 pub fn pin_attempt(
   project: &LoadedProject,
@@ -1326,10 +1528,16 @@ pub fn pin_attempt(
   let target_node = &pipeline.nodes[&target_ref.node];
 
   if require_clean_git {
-    let prov = collect_git_provenance(&project.repo_root);
+    let prov = collect_git_provenance(project);
     let reachable_files: BTreeSet<String> = ordered
       .iter()
-      .filter_map(|id| pipeline.nodes[id].display_file.clone())
+      .flat_map(|id| {
+        let n = &pipeline.nodes[id];
+        n.display_files
+          .iter()
+          .cloned()
+          .chain(n.display_file.clone())
+      })
       .collect();
     let pipe_rel = pipeline
       .path
@@ -1358,12 +1566,11 @@ pub fn pin_attempt(
   }
   let artifact_sha256 = attempt.output_png_sha256.clone().ok_or_else(|| {
     ArtflowError::Verification(format!(
-      "Attempt `{}` has no archived output PNG",
+      "Attempt `{}` has no archived output artifact",
       attempt.attempt_id
     ))
   })?;
 
-  // Recompute current upstream request digest and verify exact match!
   let (_, live_values) = build_target(
     project,
     registry,
@@ -1374,7 +1581,7 @@ pub fn pin_attempt(
       materialize: false,
     },
   )?;
-  let frozen = freeze_provider_from_live(target_node, &live_values)?;
+  let (frozen, _) = freeze_provider_from_live(target_node, registry, &live_values)?;
   if frozen.request_digest != attempt.request_digest {
     return Err(ArtflowError::Verification(format!(
       "Attempt `{}` was built for request `{}` which does not match current graph request `{}`",
@@ -1382,11 +1589,11 @@ pub fn pin_attempt(
     )));
   }
 
-  let png_bytes = store.get_blob(&artifact_sha256)?;
+  let bytes = store.get_blob(&artifact_sha256)?;
   let pipe_dir = pipeline.path.parent().unwrap_or_else(|| Path::new("."));
   let orig_rel = format!("originals/{artifact_sha256}.png");
   let orig_path = pipe_dir.join(&orig_rel);
-  Store::write_atomic(&orig_path, &png_bytes, true)?;
+  Store::write_atomic(&orig_path, &bytes, true)?;
 
   let mut lock = load_lockfile(pipeline)?;
   lock.pins.insert(
@@ -1459,33 +1666,40 @@ pub fn export_target(
     ));
   }
 
-  let png_bytes = match &run.target_output {
-    Some(StoredValueMeta::Image { png_sha256, .. }) => store.get_blob(png_sha256)?,
-    _ => {
-      return Err(ArtflowError::Verification(format!(
-        "Export target `{selector}` did not produce an image"
-      )));
-    }
-  };
+  let target_meta = run.target_output.as_ref().ok_or_else(|| {
+    ArtflowError::Verification(format!("Export target `{selector}` produced no output"))
+  })?;
+  let (_, out_bytes) = exportable_output_bytes(store, target_meta)?;
 
   let mut written = Vec::new();
   for (dest_rel, _) in matching {
     let dest = project.manifest_dir.join(dest_rel);
-    Store::write_atomic(&dest, &png_bytes, false)?;
+    Store::write_atomic(&dest, &out_bytes, false)?;
     written.push(dest);
   }
   Ok(written)
 }
 
 /// Mechanically verifies every declared export and every owned asset directory offline:
-/// 1. Rebuilds every declared export target offline from YAML + pinned originals.
-/// 2. Compares byte-exact SHA-256 against the file on disk.
-/// 3. Fails if any Artflow-owned directory contains an unexpected/unmanaged PNG.
-pub fn verify_locked_offline(
+/// 1. Optionally rejects dirty checkouts when `require_locked` is true.
+/// 2. Rebuilds every declared export target offline from YAML + pinned originals.
+/// 3. Compares byte-exact SHA-256 against the file on disk.
+/// 4. Fails if any Artflow-owned directory contains an unexpected/unmanaged file.
+pub fn verify_locked_offline_checked(
   project: &LoadedProject,
   registry: &NodeRegistry,
   store: &Store,
+  require_locked: bool,
 ) -> Result<Vec<String>> {
+  if require_locked {
+    let prov = collect_git_provenance(project);
+    if prov.dirty {
+      return Err(ArtflowError::Verification(
+        "Cannot run `--locked` verify on a dirty checkout; commit your changes first".into(),
+      ));
+    }
+  }
+
   let mut verified = Vec::new();
   let mut expected_owned_files: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -1516,15 +1730,13 @@ pub fn verify_locked_offline(
         spec.target, run.status
       )));
     }
-    let expected_sha = match &run.target_output {
-      Some(StoredValueMeta::Image { png_sha256, .. }) => png_sha256.clone(),
-      _ => {
-        return Err(ArtflowError::Verification(format!(
-          "Export target `{}` did not produce an image",
-          spec.target
-        )));
-      }
-    };
+    let target_meta = run.target_output.as_ref().ok_or_else(|| {
+      ArtflowError::Verification(format!(
+        "Export target `{}` produced no output",
+        spec.target
+      ))
+    })?;
+    let (expected_sha, _) = exportable_output_bytes(store, target_meta)?;
     let disk_bytes = fs::read(&canon_dest).map_err(|e| ArtflowError::io(&canon_dest, e))?;
     let actual_sha = sha256_hex(&disk_bytes);
     if actual_sha != expected_sha {
@@ -1538,7 +1750,7 @@ pub fn verify_locked_offline(
     verified.push(format!("{dest_rel} == {} ({})", spec.target, &actual_sha[..12]));
   }
 
-  // Enforce strict ownership: no extra/unmanaged PNGs inside declared owned_dirs.
+  // Enforce strict ownership: no unmanaged asset files inside declared owned_dirs.
   for dir_rel in &project.manifest.owned_dirs {
     let dir = project.manifest_dir.join(dir_rel);
     if !dir.is_dir() {
@@ -1547,11 +1759,15 @@ pub fn verify_locked_offline(
     for entry in fs::read_dir(&dir).map_err(|e| ArtflowError::io(&dir, e))? {
       let entry = entry.map_err(|e| ArtflowError::io(&dir, e))?;
       let path = entry.path();
-      if path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
+      let is_hidden = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.'));
+      if path.is_file() && !is_hidden {
         let canon = fs::canonicalize(&path).map_err(|e| ArtflowError::io(&path, e))?;
         if !expected_owned_files.contains(&canon) {
           return Err(ArtflowError::Verification(format!(
-            "Unmanaged PNG `{}` found inside Artflow-owned directory `{dir_rel}`. All assets in owned directories must be declared exports.",
+            "Unmanaged file `{}` found inside Artflow-owned directory `{dir_rel}`. All assets in owned directories must be declared exports.",
             path.display()
           )));
         }
@@ -1560,6 +1776,14 @@ pub fn verify_locked_offline(
   }
 
   Ok(verified)
+}
+
+pub fn verify_locked_offline(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+) -> Result<Vec<String>> {
+  verify_locked_offline_checked(project, registry, store, false)
 }
 
 /// Compares two recorded runs (changed nodes, image metrics, and optional side-by-side diff sheet PNG).
@@ -1646,9 +1870,7 @@ pub enum NodeRunMode {
   WithDependencies,
 }
 
-/// The first paid click only prepares a request. Confirmation must name that
-/// exact node and digest. Upstream providers can only replay a pin.
-pub fn run_node_from_ui(
+fn run_node_from_ui_inner(
   project: &LoadedProject,
   registry: &NodeRegistry,
   store: &Store,
@@ -1656,7 +1878,7 @@ pub fn run_node_from_ui(
   node_id: &str,
   mode: NodeRunMode,
   confirmation: Option<(&str, &str)>,
-  provider_adapter: Option<&dyn ProviderAdapter>,
+  backend: Option<DispatchBackend<'_>>,
 ) -> Result<(RunRecord, Option<PrepRecord>, Option<AttemptRecord>)> {
   let pipeline = project
     .pipelines
@@ -1667,11 +1889,29 @@ pub fn run_node_from_ui(
     .get(node_id)
     .ok_or_else(|| ArtflowError::Other("Unknown node".into()))?;
   let paid = node.execution_class == ExecutionClass::Provider;
-  if paid && provider_adapter.is_none() {
-    return Err(ArtflowError::PaidBlocked(
-      "Start the viewer with --gemini-key-file to enable paid runs".into(),
-    ));
+  if paid {
+    let provider_impl = registry.provider_node(&node.uses).ok_or_else(|| {
+      ArtflowError::PaidBlocked(format!("Unsupported provider node `{}`", node.uses))
+    })?;
+    let required_secret = provider_impl.secret_name();
+    let armed = match (&backend, required_secret) {
+      (Some(DispatchBackend::Adapter(_)), _) => true,
+      (Some(DispatchBackend::Secrets(secrets, _)), Some(name)) => secrets.get(name).is_some(),
+      (Some(DispatchBackend::Secrets(_, _)), None) => true,
+      (None, Some(_)) => false,
+      (None, None) => true,
+    };
+    if !armed {
+      let secret_flag = required_secret
+        .map(|s| format!("--secret {s}=<file>"))
+        .unwrap_or_else(|| "--secret <name>=<file>".into());
+      return Err(ArtflowError::PaidBlocked(format!(
+        "Start the viewer with `{secret_flag}` to enable paid runs for `{}`",
+        node.uses
+      )));
+    }
   }
+
   let options = if let Some((id, digest)) = confirmation {
     if !paid
       || !store.list_open_preps(Some(pipeline_id))?.iter().any(|p| {
@@ -1697,12 +1937,14 @@ pub fn run_node_from_ui(
   } else {
     None
   };
+
   let label = pipeline
     .targets
     .iter()
     .find(|(_, socket)| socket.node == node_id)
     .map(|(name, _)| name.clone())
     .unwrap_or_else(|| format!("node:{node_id}"));
+  let dispatch = options.as_ref().zip(backend);
   let (run, values, attempt) = execute_graph(
     project,
     registry,
@@ -1713,13 +1955,65 @@ pub fn run_node_from_ui(
       materialize: false,
     },
     Some(node_id),
-    options.as_ref().zip(provider_adapter),
+    dispatch,
   )?;
   let prep = if paid && confirmation.is_none() {
-    let frozen = freeze_provider_from_live(node, &values)?;
-    Some(record_preparation(store, &run, node, &frozen)?)
+    let (frozen, provider_impl) = freeze_provider_from_live(node, registry, &values)?;
+    Some(record_preparation(
+      store,
+      &run,
+      node,
+      &frozen,
+      &provider_impl.price_note(),
+    )?)
   } else {
     None
   };
   Ok((run, prep, attempt))
+}
+
+/// Runs a selected node from the viewer using armed named secrets (no env-var fallback in viewer).
+pub fn run_node_from_ui_with_secrets(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+  pipeline_id: &str,
+  node_id: &str,
+  mode: NodeRunMode,
+  confirmation: Option<(&str, &str)>,
+  secrets: &SecretStore,
+) -> Result<(RunRecord, Option<PrepRecord>, Option<AttemptRecord>)> {
+  run_node_from_ui_inner(
+    project,
+    registry,
+    store,
+    pipeline_id,
+    node_id,
+    mode,
+    confirmation,
+    Some(DispatchBackend::Secrets(secrets, false)),
+  )
+}
+
+/// Backwards-compatible UI runner accepting an explicit `ProviderAdapter` (for tests).
+pub fn run_node_from_ui(
+  project: &LoadedProject,
+  registry: &NodeRegistry,
+  store: &Store,
+  pipeline_id: &str,
+  node_id: &str,
+  mode: NodeRunMode,
+  confirmation: Option<(&str, &str)>,
+  provider_adapter: Option<&dyn ProviderAdapter>,
+) -> Result<(RunRecord, Option<PrepRecord>, Option<AttemptRecord>)> {
+  run_node_from_ui_inner(
+    project,
+    registry,
+    store,
+    pipeline_id,
+    node_id,
+    mode,
+    confirmation,
+    provider_adapter.map(DispatchBackend::Adapter),
+  )
 }

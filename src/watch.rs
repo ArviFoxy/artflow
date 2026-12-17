@@ -30,7 +30,12 @@ fn project_paths(project: &LoadedProject) -> BTreeSet<PathBuf> {
   for pipe in project.pipelines.values() {
     paths.insert(pipe.path.clone());
     paths.insert(lockfile_path_for(pipe));
-    paths.extend(pipe.nodes.values().filter_map(|node| node.resolved_file.clone()));
+    for node in pipe.nodes.values() {
+      if let Some(file) = &node.resolved_file {
+        paths.insert(file.clone());
+      }
+      paths.extend(node.resolved_files.iter().cloned());
+    }
   }
   paths
 }
@@ -137,6 +142,6 @@ impl ProjectWatch {
         }
       }
     });
-    Self {send, revisions}
+    Self { send, revisions }
   }
 }

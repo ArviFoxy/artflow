@@ -1,12 +1,12 @@
 use crate::engine::{
   BuildOptions, build_target, default_hourly_limit, diff_runs, export_target,
-  generate_paid_target, pin_attempt, plan_target, prepare_paid_target, verify_locked_offline,
+  generate_paid_target_with_secrets, pin_attempt, plan_target, prepare_paid_target,
+  verify_locked_offline_checked,
 };
 use crate::error::{ArtflowError, Result};
 use crate::graph::{NodeRegistry, find_manifest, load_project};
 use crate::lockfile::all_pinned_digests;
-use crate::provider::GenerateOptions;
-use crate::provider::google::GoogleProvider;
+use crate::provider::{GenerateOptions, SecretStore};
 use crate::store::Store;
 use crate::viewer::serve_viewer;
 use clap::{Parser, Subcommand};
@@ -80,7 +80,13 @@ enum Command {
   View {
     #[arg(long, default_value_t = 8192)]
     port: u16,
-    /// Optional path to a temporary secret file containing the Gemini API key for UI-triggered paid runs.
+    /// Optional path to the built `web/dist` directory (overrides `ARTFLOW_WEB_DIST`).
+    #[arg(long)]
+    web_dist: Option<PathBuf>,
+    /// Repeatable named secret file (`--secret google=/path/to/key`, `--secret openai=/path/to/key`).
+    #[arg(long = "secret", value_name = "NAME=PATH")]
+    secrets: Vec<String>,
+    /// Convenience alias for `--secret google=<path>`.
     #[arg(long)]
     gemini_key_file: Option<PathBuf>,
   },
@@ -102,7 +108,7 @@ enum Command {
     #[arg(long, default_value_t = 1)]
     max_requests: u32,
   },
-  /// Pin a succeeded paid attempt into the pipeline's artflow.lock and copy its original PNG.
+  /// Pin a succeeded paid attempt into the pipeline's artflow.lock and copy its original artifact.
   Pin {
     target: String,
     #[arg(long)]
@@ -123,6 +129,23 @@ enum Command {
   },
   /// Prune disposable local cache entries while preserving all runs, attempts, and pinned blobs.
   Prune,
+}
+
+fn to_pretty_json<T: serde::Serialize>(val: &T) -> Result<String> {
+  serde_json::to_string_pretty(val)
+    .map_err(|e| ArtflowError::Other(format!("Failed to serialize JSON output: {e}")))
+}
+
+fn read_secret_file(name: &str, path: &PathBuf) -> Result<String> {
+  let raw = std::fs::read_to_string(path).map_err(|e| ArtflowError::io(path, e))?;
+  let trimmed = raw.trim().to_string();
+  if trimmed.is_empty() {
+    return Err(ArtflowError::PaidBlocked(format!(
+      "Secret file for `{name}` (`{}`) is empty",
+      path.display()
+    )));
+  }
+  Ok(trimmed)
 }
 
 pub fn run_cli(registry: NodeRegistry) -> Result<()> {
@@ -156,12 +179,11 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
           .collect();
         println!(
           "{}",
-          serde_json::to_string_pretty(&json!({
+          to_pretty_json(&json!({
             "project_id": project.manifest.project_id,
             "default_target": project.manifest.default_target,
             "pipelines": map,
-          }))
-          .unwrap()
+          }))?
         );
       } else {
         println!("Project: {}", project.manifest.project_id);
@@ -185,9 +207,9 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
       json: as_json,
     } => {
       let selector = resolve_target(target)?;
-      let report = plan_target(&project, &store, &selector)?;
+      let report = plan_target(&project, &registry, &store, &selector)?;
       if as_json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        println!("{}", to_pretty_json(&report)?);
       } else {
         println!(
           "Plan for {selector} (branch={}, commit={}, dirty={}, code_changed={})",
@@ -198,11 +220,11 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
         );
         for item in &report.nodes {
           println!(
-            "  [{:<22}] {:<24} ({}) -> {}",
+            "  [{:20}] {:24} ({}) -- {}",
             item.action,
             item.node_id,
             item.uses,
-            item.reasons.join(", ")
+            item.reasons.join("; ")
           );
         }
       }
@@ -225,47 +247,63 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
       )?;
       let viewer_url = format!("http://127.0.0.1:{}/runs/{}", cli.viewer_port, run.run_id);
       if as_json {
+        let mut node_summaries = serde_json::Map::new();
+        for (id, rec) in &run.nodes {
+          node_summaries.insert(
+            id.clone(),
+            json!({
+              "status": rec.status,
+              "uses": rec.uses,
+              "elapsed_ms": rec.elapsed_ms,
+              "work_key": rec.work_key,
+              "change_reasons": rec.change_reasons,
+              "preview_png_sha256": rec.preview_png_sha256,
+              "metrics": rec.metrics,
+              "diagnostics": rec.diagnostics,
+              "error": rec.error,
+            }),
+          );
+        }
         println!(
           "{}",
-          serde_json::to_string_pretty(&json!({
+          to_pretty_json(&json!({
             "run_id": run.run_id,
             "status": run.status,
+            "target": selector,
             "viewer_url": viewer_url,
             "provenance": run.provenance,
             "materialized_outputs": run.materialized_outputs,
-            "target_output": run.target_output,
-            "nodes": run.nodes,
-          }))
-          .unwrap()
+            "nodes": node_summaries,
+          }))?
         );
       } else {
-        println!(
-          "Run {} [{}] target={selector} (dirty={}, code_changed={})",
-          run.run_id, run.status, run.provenance.dirty, run.provenance.node_code_changed
-        );
-        for node in run.nodes.values() {
+        println!("Run {} [{}] -> {}", run.run_id, run.status, selector);
+        println!("  Viewer: {viewer_url}");
+        if run.provenance.node_code_changed {
+          println!("  Warning: NODE CODE CHANGED (uncommitted Rust changes in worktree)");
+        }
+        for (sel, path) in &run.materialized_outputs {
+          println!("  Output ({sel}): {path}");
+        }
+        for (id, rec) in &run.nodes {
           println!(
-            "  {:<13} {:<24} {:>4}ms  {}",
-            format!("{:?}", node.status),
-            node.node_id,
-            node.elapsed_ms,
-            node.change_reasons.join(", ")
+            "  - {:24} [{:?}] ({} ms) {}",
+            id,
+            rec.status,
+            rec.elapsed_ms,
+            rec.change_reasons.join(", ")
           );
-          for diag in &node.diagnostics {
-            println!("      [{}] {}: {}", diag.severity, diag.code, diag.message);
+          if let Some(err) = &rec.error {
+            println!("      error: {err}");
           }
-          if let Some(err) = &node.error {
-            println!("      ERROR: {err}");
+          for d in &rec.diagnostics {
+            println!("      [{}] {}: {}", d.severity, d.code, d.message);
           }
         }
-        for (k, p) in &run.materialized_outputs {
-          println!("Output {k}: {p}");
-        }
-        println!("Viewer: {viewer_url}");
       }
       if run.status != "succeeded" {
         return Err(ArtflowError::Other(format!(
-          "Build finished with status `{}`",
+          "Build `{selector}` finished with status `{}`",
           run.status
         )));
       }
@@ -278,15 +316,15 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
     } => {
       let (report, _) = diff_runs(&project, &store, &run_a, &run_b, sheet)?;
       if as_json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        println!("{}", to_pretty_json(&report)?);
       } else {
-        println!("Diff {} vs {}", report.run_a, report.run_b);
-        println!("  Changed nodes: {}", report.changed_nodes.join(", "));
+        println!("Diff {} -> {} ({}:{})", report.run_a, report.run_b, report.pipeline_id, report.target);
+        println!("  Changed nodes: {}", if report.changed_nodes.is_empty() { "none".into() } else { report.changed_nodes.join(", ") });
         if let Some(m) = &report.image_diff_metrics {
           println!("  Image metrics: {m}");
         }
         if let Some(p) = &report.diff_sheet_path {
-          println!("  Diff sheet: {p}");
+          println!("  Diff sheet:    {p}");
         }
       }
     }
@@ -299,32 +337,38 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
       if as_json {
         println!(
           "{}",
-          serde_json::to_string_pretty(&json!({
-            "runs": runs,
+          to_pretty_json(&json!({
+            "runs": runs.iter().map(|r| json!({
+              "run_id": r.run_id,
+              "pipeline_id": r.pipeline_id,
+              "target": r.target,
+              "status": r.status,
+              "started_at": r.started_at,
+              "commit": r.provenance.commit,
+              "dirty": r.provenance.dirty,
+            })).collect::<Vec<_>>(),
             "attempts": attempts,
-          }))
-          .unwrap()
+          }))?
         );
       } else {
         println!("Runs ({}):", runs.len());
         for r in runs.iter().take(20) {
           println!(
-            "  {}  {:<10}  {}:{}  branch={} dirty={} code_changed={}",
+            "  {}  {:10}  {}:{}  [{}]{}",
             r.run_id,
             r.status,
             r.pipeline_id,
             r.target,
-            r.provenance.branch,
-            r.provenance.dirty,
-            r.provenance.node_code_changed
+            r.provenance.commit,
+            if r.provenance.dirty { " (dirty)" } else { "" }
           );
         }
         println!("Paid attempts ({}):", attempts.len());
         for a in attempts.iter().take(20) {
           println!(
-            "  {}  {:<10}  {}:{}  model={} req={}",
+            "  {}  {:?}  {}:{}  model={}  digest={}",
             a.attempt_id,
-            format!("{:?}", a.outcome),
+            a.outcome,
             a.pipeline_id,
             a.target,
             a.model,
@@ -336,40 +380,61 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
     Command::Inspect { id, json: as_json } => {
       if let Some(run) = store.find_run(&id)? {
         if as_json {
-          println!("{}", serde_json::to_string_pretty(&run).unwrap());
+          println!("{}", to_pretty_json(&run)?);
         } else {
-          println!("Run {} ({}:{}) status={}", run.run_id, run.pipeline_id, run.target, run.status);
-          println!("  Worktree: {} ({} @ {})", run.provenance.worktree, run.provenance.branch, run.provenance.commit);
-          println!("  Dirty: {} | Node code changed: {}", run.provenance.dirty, run.provenance.node_code_changed);
-          for n in run.nodes.values() {
-            println!("  Node {} [{:?}] metrics={}", n.node_id, n.status, json!(n.metrics));
+          println!(
+            "Run {} ({}:{}) status={}",
+            run.run_id, run.pipeline_id, run.target, run.status
+          );
+          for (nid, rec) in &run.nodes {
+            println!("  {nid}: {:?} metrics={:?}", rec.status, rec.metrics);
           }
         }
       } else if let Some(att) = store.find_attempt(&id)? {
-        println!("{}", serde_json::to_string_pretty(&att).unwrap());
+        if as_json {
+          println!("{}", to_pretty_json(&att)?);
+        } else {
+          println!(
+            "Attempt {} ({}:{}) outcome={:?} model={} digest={}",
+            att.attempt_id, att.pipeline_id, att.target, att.outcome, att.model, att.request_digest
+          );
+          if let Some(err) = &att.error {
+            println!("  error: {err}");
+          }
+        }
       } else {
-        return Err(ArtflowError::Other(format!("No run or attempt found for `{id}`")));
+        return Err(ArtflowError::Other(format!(
+          "No run or attempt found for `{id}`"
+        )));
       }
     }
     Command::View {
       port,
+      web_dist,
+      secrets: secret_specs,
       gemini_key_file,
     } => {
-      let api_key = match gemini_key_file {
-        Some(path) => {
-          let raw = std::fs::read_to_string(&path).map_err(|e| ArtflowError::io(&path, e))?;
-          let trimmed = raw.trim().to_string();
-          if trimmed.is_empty() {
-            return Err(ArtflowError::PaidBlocked(format!(
-              "Gemini key file `{}` is empty",
-              path.display()
-            )));
-          }
-          Some(trimmed)
+      let mut secrets = SecretStore::new();
+      if let Some(path) = gemini_key_file {
+        let key = read_secret_file("google", &path)?;
+        secrets.insert("google", key);
+      }
+      for spec in secret_specs {
+        let Some((name, path_str)) = spec.split_once('=') else {
+          return Err(ArtflowError::PaidBlocked(format!(
+            "Invalid `--secret` argument `{spec}` (expected `NAME=PATH`)"
+          )));
+        };
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+          return Err(ArtflowError::PaidBlocked(format!(
+            "Invalid `--secret` argument `{spec}`: empty secret name"
+          )));
         }
-        None => None,
-      };
-      serve_viewer(&project, registry, store, port, api_key)?;
+        let key = read_secret_file(trimmed_name, &PathBuf::from(path_str.trim()))?;
+        secrets.insert(trimmed_name, key);
+      }
+      serve_viewer(&project, registry, store, port, web_dist, secrets)?;
     }
     Command::Prepare {
       target,
@@ -384,15 +449,17 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
       if as_json {
         println!(
           "{}",
-          serde_json::to_string_pretty(&json!({
+          to_pretty_json(&json!({
             "prep": prep,
             "human_command": cmd,
             "viewer_url": viewer_url,
-          }))
-          .unwrap()
+          }))?
         );
       } else {
-        println!("Prepared paid request `{}` (no network request sent):", prep.prep_id);
+        println!(
+          "Prepared paid request `{}` (no network request sent):",
+          prep.prep_id
+        );
         println!("  Target:          {target}");
         println!("  Provider/Model:  {} / {}", prep.provider, prep.model);
         println!("  Request digest:  {}", prep.request_digest);
@@ -423,8 +490,16 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
         require_tty: true,
         hourly_limit: default_hourly_limit(),
       };
-      let adapter = GoogleProvider::new();
-      let attempt = generate_paid_target(&project, &registry, &store, &target, &opts, &adapter)?;
+      let secrets = SecretStore::new();
+      let attempt = generate_paid_target_with_secrets(
+        &project,
+        &registry,
+        &store,
+        &target,
+        &opts,
+        &secrets,
+        true,
+      )?;
       println!(
         "Attempt {} finalized with outcome `{:?}`",
         attempt.attempt_id, attempt.outcome
@@ -451,10 +526,10 @@ pub fn run_cli(registry: NodeRegistry) -> Result<()> {
       }
     }
     Command::Verify {
-      locked: _,
+      locked,
       offline: _,
     } => {
-      let verified = verify_locked_offline(&project, &registry, &store)?;
+      let verified = verify_locked_offline_checked(&project, &registry, &store, locked)?;
       println!("Verified {} declared export(s) offline:", verified.len());
       for line in verified {
         println!("  OK: {line}");

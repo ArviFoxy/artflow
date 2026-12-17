@@ -1,20 +1,25 @@
+pub mod color;
 pub mod direction;
 pub mod format;
 pub mod image_ops;
 pub mod loaders;
+pub mod params;
 
 use crate::graph::NodeRegistry;
-use crate::provider::register_provider_descriptors;
+use crate::provider::StandardProviderPack;
 
-/// Registers all built-in framework nodes (loaders, text ops, image ops, provider descriptors).
+/// Registers all standard library node packs through the unified `NodeRegistry::register_pack` API.
+pub fn register_standard_packs(registry: &mut NodeRegistry) {
+  registry.register_pack(loaders::CoreLoaderPack);
+  registry.register_pack(format::TextPack);
+  registry.register_pack(params::ParamsPack);
+  registry.register_pack(color::ColorPack);
+  registry.register_pack(direction::MathPack);
+  registry.register_pack(image_ops::ImagePack);
+  registry.register_pack(StandardProviderPack);
+}
+
+/// Alias kept for callers upgrading from earlier versions.
 pub fn register_builtin_nodes(registry: &mut NodeRegistry) {
-  loaders::register_loader_descriptors(registry);
-  registry.register_local(loaders::TextConcatNode);
-  registry.register_local(format::FormatString);
-  registry.register_local(direction::Direction3);
-  registry.register_local(image_ops::ImageResizeNode);
-  registry.register_local(image_ops::ImageGridNode);
-  registry.register_local(image_ops::ImageScaleSheetNode);
-  registry.register_local(image_ops::ImageDiffNode);
-  register_provider_descriptors(registry);
+  register_standard_packs(registry);
 }

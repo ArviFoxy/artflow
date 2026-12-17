@@ -1,16 +1,20 @@
-use crate::engine::{NodeRunMode, collect_git_provenance, diff_runs, run_node_from_ui};
+use crate::engine::{
+  NodeRunMode, collect_git_provenance, diff_runs, execute_loader_node,
+  run_node_from_ui_with_secrets,
+};
 use crate::error::{ArtflowError, Result};
 use crate::graph::{
-  LoadedProject, LocalNode, NodeContext, NodeRegistry, ResolvedPipeline, load_project,
+  ExecutionClass, LoadedProject, NodeContext, NodeRegistry, ResolvedPipeline, load_project,
 };
 use crate::lockfile::load_lockfile;
-use crate::nodes::loaders::execute_loader;
-use crate::provider::google::GoogleProvider;
+use crate::provider::SecretStore;
 use crate::store::Store;
-use crate::value::Value;
+use crate::value::{Value, ValueType, sha256_hex};
+use crate::watch::ProjectWatch;
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -23,21 +27,19 @@ use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use crate::watch::ProjectWatch;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 struct ViewerState {
-  watch: ProjectWatch,
   manifest_path: PathBuf,
   registry: Arc<NodeRegistry>,
   store: Store,
   web_dist_dir: PathBuf,
-  session_token: String,
+  watch: ProjectWatch,
   run_lock: Arc<tokio::sync::Mutex<()>>,
-  /// In-memory Gemini API key supplied at viewer launch (never logged or returned over HTTP).
-  gemini_api_key: Option<String>,
+  session_token: String,
+  secrets: SecretStore,
 }
 
 impl ViewerState {
@@ -52,18 +54,22 @@ struct PipelineQuery {
 }
 
 #[derive(Deserialize)]
-struct EventsQuery {
-  after: Option<u64>,
-}
-
-#[derive(Deserialize)]
 struct DiffQuery {
   a: String,
   b: String,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+struct EventsQuery {
+  after: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct BlobQuery {
+  mime: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RunNodeRequest {
   pipeline_id: String,
   node_id: String,
@@ -72,17 +78,16 @@ struct RunNodeRequest {
   request_digest: Option<String>,
 }
 
-/// Reject foreign browser requests before extracting any command payload.
-async fn viewer_security_guard(req: axum::extract::Request, next: Next) -> Response {
-  let method = req.method().clone();
-  let path = req.uri().path().to_string();
-  let is_allowed_post = method == Method::POST
+/// Security guard: rejects non-loopback hosts, DNS rebinding, and cross-origin requests.
+async fn viewer_security_guard(req: Request<Body>, next: Next) -> Response {
+  let path = req.uri().path();
+  let is_allowed_post = req.method() == Method::POST
     && (path == "/api/v1/run"
       || (path.starts_with("/api/v1/pipelines/") && path.ends_with("/source")));
-  if method != Method::GET && method != Method::HEAD && !is_allowed_post {
+  if !matches!(*req.method(), Method::GET | Method::HEAD) && !is_allowed_post {
     return (
       StatusCode::METHOD_NOT_ALLOWED,
-      "Artflow viewer does not allow mutating pipeline definitions",
+      "Only GET/HEAD, POST /api/v1/run, and node source saves are allowed",
     )
       .into_response();
   }
@@ -102,94 +107,155 @@ async fn viewer_security_guard(req: axum::extract::Request, next: Next) -> Respo
     return (StatusCode::FORBIDDEN, "Foreign origin rejected").into_response();
   }
   let mut resp = next.run(req).await;
-  resp.headers_mut().insert(
-    header::CONTENT_SECURITY_POLICY,
-    HeaderValue::from_static(
-      "frame-ancestors 'none'; default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'",
-    ),
-  );
+  if !resp.headers().contains_key(header::CONTENT_SECURITY_POLICY) {
+    resp.headers_mut().insert(
+      header::CONTENT_SECURITY_POLICY,
+      HeaderValue::from_static(
+        "frame-ancestors 'none'; default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'",
+      ),
+    );
+  }
   resp
 }
 
-/// Evaluate live text with the same pure nodes as the runner.
-/// For a saved run only read outputs that belong to its immutable record.
+fn value_to_preview(value: &Value) -> Option<serde_json::Value> {
+  match value {
+    Value::Text(text) => Some(json!({"kind": "text", "text": text})),
+    Value::Scalar(v) => Some(json!({"kind": "scalar", "value": v})),
+    Value::Params(val) => Some(params_to_preview(val)),
+    Value::Struct {
+      type_name, json, ..
+    } if type_name == "yaml" => Some(params_to_preview(json)),
+    Value::Asset(asset) => Some(json!({
+      "kind": "asset",
+      "media_type": asset.media_type,
+      "extension": asset.extension,
+      "bytes": asset.bytes.len(),
+    })),
+    _ => None,
+  }
+}
+
+fn params_to_preview(val: &serde_json::Value) -> serde_json::Value {
+  if let Some(hex) = val.as_str()
+    && hex.len() == 7
+    && hex.starts_with('#')
+    && hex[1..].bytes().all(|b| b.is_ascii_hexdigit())
+  {
+    json!({"kind": "color", "hex": hex})
+  } else {
+    let yaml = serde_yaml_ng::to_string(val).unwrap_or_else(|_| val.to_string());
+    json!({"kind": "yaml", "text": yaml.trim()})
+  }
+}
+
+/// Evaluates cheap pure nodes (`live_preview() == true`) and loaders through `registry`.
+/// For saved runs, reads only outputs stored in the immutable run record (supporting both
+/// `Params` and legacy `Struct("yaml")` records so historical previews stay intact).
 fn collect_pipeline_node_previews(
   pipe: &ResolvedPipeline,
+  registry: &NodeRegistry,
   snapshot: Option<(&Store, &crate::store::RunRecord)>,
 ) -> BTreeMap<String, serde_json::Value> {
   let mut previews = BTreeMap::new();
   let mut values = BTreeMap::<(String, String), Value>::new();
+
   for id in &pipe.topo_order {
     let node = &pipe.nodes[id];
-    let socket = match node.uses.as_str() {
-      "core.load_text@1" | "text.concat@1" | "text.format@1" => "text",
-      "core.load_yaml@1" => "data",
-      _ => continue,
-    };
-    let value = if let Some((store, run)) = snapshot {
-      run
-        .nodes
-        .get(id)
-        .and_then(|record| record.outputs.get(socket))
-        .and_then(|meta| store.load_value(meta).ok())
-    } else if matches!(node.uses.as_str(), "text.concat@1" | "text.format@1") {
-      let op: &dyn LocalNode = match node.uses.as_str() {
-        "text.concat@1" => &crate::nodes::loaders::TextConcatNode,
-        _ => &crate::nodes::format::FormatString,
+    if let Some((store, run)) = snapshot {
+      let Some(record) = run.nodes.get(id) else {
+        continue;
       };
-      let inputs = node
-        .inputs
-        .iter()
-        .map(|socket| {
-          let refs = node.bindings.get(&socket.name)?;
-          let mut resolved = refs
-            .iter()
-            .map(|r| values.get(&(r.node.clone(), r.socket.clone())).cloned());
-          let value = if matches!(socket.value_type, crate::ValueType::List(_)) {
-            Value::List(resolved.collect::<Option<Vec<_>>>()?)
-          } else {
-            resolved.next()??
-          };
-          Some((socket.name.clone(), value))
-        })
-        .collect::<Option<BTreeMap<_, _>>>();
-      let Some(inputs) = inputs else { continue };
-      match op.execute(&NodeContext {
-        node_id: id,
-        inputs: &inputs,
-        params: &node.params,
-      }) {
-        Ok(mut out) => out.values.remove(socket),
-        Err(e) => {
-          previews.insert(id.clone(), json!({"kind":"error","text":e.to_string()}));
+      for (sock, meta) in &record.outputs {
+        if let Ok(val) = store.load_value(meta) {
+          if let Some(preview) = value_to_preview(&val) {
+            previews.insert(id.clone(), preview);
+            values.insert((id.clone(), sock.clone()), val);
+            break;
+          }
+          values.insert((id.clone(), sock.clone()), val);
+        }
+      }
+      continue;
+    }
+
+    let out = match node.execution_class {
+      ExecutionClass::Loader => {
+        // Avoid decoding large PNGs on every `/api/v1/project` load; image loaders serve via `/source-png`.
+        if node
+          .outputs
+          .iter()
+          .all(|s| s.value_type == ValueType::Image)
+        {
           continue;
         }
+        execute_loader_node(node, registry).ok().map(|(o, _)| o)
       }
-    } else {
-      execute_loader(node)
-        .ok()
-        .and_then(|(mut out, _)| out.values.remove(socket))
-    };
-    if let Some(v) = &value {
-      values.insert((id.clone(), socket.into()), v.clone());
-    }
-    let preview = match value {
-      Some(Value::Text(text)) => json!({"kind":"text","text":text}),
-      Some(Value::Struct { json: val, .. }) => {
-        if let Some(hex) = val.as_str()
-          && hex.len() == 7
-          && hex.starts_with('#')
-          && hex[1..].bytes().all(|b| b.is_ascii_hexdigit())
-        {
-          json!({"kind":"color","hex":hex})
-        } else {
-          let yaml = serde_yaml_ng::to_string(&val).unwrap_or_else(|_| val.to_string());
-          json!({"kind":"yaml","text":yaml.trim()})
+      ExecutionClass::Local if node.live_preview => {
+        let Some(op) = registry.local_node(&node.uses) else {
+          continue;
+        };
+        let mut resolved_inputs = BTreeMap::new();
+        let mut ready = true;
+        for sock in &node.inputs {
+          let Some(refs) = node.bindings.get(&sock.name) else {
+            if !sock.optional {
+              ready = false;
+              break;
+            }
+            continue;
+          };
+          let mut vals = Vec::with_capacity(refs.len());
+          for r in refs {
+            let Some(v) = values.get(&(r.node.clone(), r.socket.clone())) else {
+              ready = false;
+              break;
+            };
+            vals.push(v.clone());
+          }
+          if !ready {
+            break;
+          }
+          let val = if matches!(sock.value_type, ValueType::List(_))
+            && (refs.len() != 1 || !matches!(vals.first(), Some(Value::List(_))))
+          {
+            Value::List(vals)
+          } else if let Some(first) = vals.into_iter().next() {
+            first
+          } else {
+            ready = false;
+            break;
+          };
+          resolved_inputs.insert(sock.name.clone(), val);
+        }
+        if !ready {
+          continue;
+        }
+        match op.execute(&NodeContext {
+          node_id: id,
+          inputs: &resolved_inputs,
+          params: &node.params,
+        }) {
+          Ok(o) => Some(o),
+          Err(e) => {
+            previews.insert(id.clone(), json!({"kind": "error", "text": e.to_string()}));
+            None
+          }
         }
       }
       _ => continue,
     };
-    previews.insert(id.clone(), preview);
+
+    if let Some(out) = out {
+      let mut preview_saved = false;
+      for (sock, val) in out.values {
+        if !preview_saved && let Some(preview) = value_to_preview(&val) {
+          previews.insert(id.clone(), preview);
+          preview_saved = true;
+        }
+        values.insert((id.clone(), sock), val);
+      }
+    }
   }
   previews
 }
@@ -197,7 +263,7 @@ fn collect_pipeline_node_previews(
 async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
   match state.reload_project() {
     Ok(proj) => {
-      let prov = collect_git_provenance(&proj.repo_root);
+      let prov = collect_git_provenance(&proj);
       let mut locks = serde_json::Map::new();
       let mut previews = serde_json::Map::new();
       let mut sources = serde_json::Map::new();
@@ -206,8 +272,10 @@ async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
           .nodes
           .iter()
           .filter_map(|(name, node)| {
-            node.resolved_file.as_ref()?;
-            let (_, digest) = execute_loader(node).ok()?;
+            if node.execution_class != ExecutionClass::Loader {
+              return None;
+            }
+            let (_, digest) = execute_loader_node(node, &state.registry).ok()?;
             let key =
               crate::engine::compute_local_work_key(node, &BTreeMap::new(), Some(&digest)).ok()?;
             Some((name, key))
@@ -219,15 +287,17 @@ async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
         }
         previews.insert(
           id.clone(),
-          json!(collect_pipeline_node_previews(pipe, None)),
+          json!(collect_pipeline_node_previews(pipe, &state.registry, None)),
         );
       }
+      let available_secrets = state.secrets.available_names();
       let payload = json!({
         "project_id": proj.manifest.project_id,
         "default_target": proj.manifest.default_target,
         "owned_dirs": proj.manifest.owned_dirs,
         "exports": proj.manifest.exports,
-        "paid_enabled": state.gemini_api_key.is_some(),
+        "available_secrets": available_secrets,
+        "paid_enabled": !state.secrets.is_empty(),
         "provenance": prov,
         "pipelines": proj.pipelines,
         "lockfiles": locks,
@@ -244,6 +314,79 @@ async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
   }
 }
 
+async fn api_nodes_ui_manifest(State(state): State<Arc<ViewerState>>) -> Response {
+  let mut items = Vec::new();
+  for bundle in state.registry.ui_bundles() {
+    let js_hash = bundle
+      .entry_js
+      .read()
+      .map(|s| sha256_hex(s.as_bytes())[..12].to_string())
+      .unwrap_or_else(|_| "err".into());
+    let css_url = bundle.styles_css.as_ref().map(|css| {
+      let css_hash = css
+        .read()
+        .map(|s| sha256_hex(s.as_bytes())[..12].to_string())
+        .unwrap_or_else(|_| "err".into());
+      format!("/api/v1/nodes/ui/{}/styles.css?v={css_hash}", bundle.id)
+    });
+    items.push(json!({
+      "id": bundle.id,
+      "entry_url": format!("/api/v1/nodes/ui/{}/index.js?v={js_hash}", bundle.id),
+      "css_url": css_url,
+    }));
+  }
+  (
+    [(header::CACHE_CONTROL, "no-store")],
+    axum::Json(json!({ "bundles": items })),
+  )
+    .into_response()
+}
+
+async fn api_nodes_ui_js(
+  State(state): State<Arc<ViewerState>>,
+  AxumPath(id): AxumPath<String>,
+) -> Response {
+  let Some(bundle) = state.registry.ui_bundle(&id) else {
+    return (StatusCode::NOT_FOUND, "Node UI bundle not found").into_response();
+  };
+  match bundle.entry_js.read() {
+    Ok(code) => (
+      [
+        (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+      ],
+      code,
+    )
+      .into_response(),
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
+}
+
+async fn api_nodes_ui_css(
+  State(state): State<Arc<ViewerState>>,
+  AxumPath(id): AxumPath<String>,
+) -> Response {
+  let Some(bundle) = state.registry.ui_bundle(&id) else {
+    return (StatusCode::NOT_FOUND, "Node UI bundle not found").into_response();
+  };
+  let Some(css) = &bundle.styles_css else {
+    return (StatusCode::NOT_FOUND, "No stylesheet for this bundle").into_response();
+  };
+  match css.read() {
+    Ok(styles) => (
+      [
+        (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+      ],
+      styles,
+    )
+      .into_response(),
+    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+  }
+}
+
 async fn api_source(
   State(state): State<Arc<ViewerState>>,
   AxumPath((pipeline, node)): AxumPath<(String, String)>,
@@ -255,7 +398,7 @@ async fn api_source(
     Ok(source) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(source)).into_response(),
     Err(e) => (
       StatusCode::BAD_REQUEST,
-      axum::Json(json!({"error":e.to_string()})),
+      axum::Json(json!({"error": e.to_string()})),
     )
       .into_response(),
   }
@@ -292,10 +435,10 @@ async fn api_save_source(
   })
   .await
   {
-    Ok(Ok(())) => axum::Json(json!({"committed":true})).into_response(),
+    Ok(Ok(())) => axum::Json(json!({"committed": true})).into_response(),
     Ok(Err(e)) => (
       StatusCode::CONFLICT,
-      axum::Json(json!({"error":e.to_string()})),
+      axum::Json(json!({"error": e.to_string()})),
     )
       .into_response(),
     Err(_) => (
@@ -336,14 +479,7 @@ async fn api_run_node(
   let res = tokio::task::spawn_blocking(move || {
     let _guard = guard;
     let proj = state_clone.reload_project()?;
-    let provider = state_clone
-      .gemini_api_key
-      .clone()
-      .map(GoogleProvider::with_api_key);
-    let adapter_ref: Option<&dyn crate::provider::ProviderAdapter> = provider
-      .as_ref()
-      .map(|p| p as &dyn crate::provider::ProviderAdapter);
-    let result = run_node_from_ui(
+    let result = run_node_from_ui_with_secrets(
       &proj,
       &state_clone.registry,
       &state_clone.store,
@@ -351,7 +487,7 @@ async fn api_run_node(
       &req.node_id,
       req.mode,
       req.prep_id.as_deref().zip(req.request_digest.as_deref()),
-      adapter_ref,
+      &state_clone.secrets,
     );
     if result.is_err() {
       let _ = state_clone.store.append_event(
@@ -409,6 +545,7 @@ async fn api_run_detail(
       let mut detail = json!(run);
       detail["node_previews"] = json!(collect_pipeline_node_previews(
         &run.graph,
+        &state.registry,
         Some((&state.store, &run))
       ));
       axum::Json(detail).into_response()
@@ -484,8 +621,10 @@ async fn api_source_png(
   let Some(node) = pipe.nodes.get(&node_id) else {
     return (StatusCode::NOT_FOUND, "Node not found").into_response();
   };
-  if node.uses != "core.load_png@1" {
-    return (StatusCode::BAD_REQUEST, "Node is not a PNG loader").into_response();
+  let is_image_loader = node.execution_class == ExecutionClass::Loader
+    && node.outputs.iter().any(|o| o.value_type == ValueType::Image);
+  if !is_image_loader {
+    return (StatusCode::BAD_REQUEST, "Node is not an image loader").into_response();
   }
   let Some(path) = &node.resolved_file else {
     return (StatusCode::NOT_FOUND, "Loader file missing").into_response();
@@ -495,9 +634,59 @@ async fn api_source_png(
       let mut headers = HeaderMap::new();
       headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
       headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+      headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+      );
       (headers, bytes).into_response()
     }
-    Err(_) => (StatusCode::NOT_FOUND, "Source PNG not readable").into_response(),
+    Err(_) => (StatusCode::NOT_FOUND, "Source image not readable").into_response(),
+  }
+}
+
+fn safe_blob_mime(requested: Option<&str>) -> &'static str {
+  match requested.map(str::trim) {
+    Some("image/png") => "image/png",
+    Some("image/jpeg") => "image/jpeg",
+    Some("image/webp") => "image/webp",
+    Some("audio/wav" | "audio/x-wav") => "audio/wav",
+    Some("audio/mpeg") => "audio/mpeg",
+    Some("audio/ogg") => "audio/ogg",
+    Some("model/gltf-binary") => "model/gltf-binary",
+    Some("application/json") => "application/json",
+    Some("text/plain") => "text/plain; charset=utf-8",
+    _ => "application/octet-stream",
+  }
+}
+
+async fn api_blob_raw(
+  State(state): State<Arc<ViewerState>>,
+  AxumPath(digest): AxumPath<String>,
+  Query(q): Query<BlobQuery>,
+) -> Response {
+  if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+    return (StatusCode::BAD_REQUEST, "Invalid SHA-256 digest").into_response();
+  }
+  match state.store.get_blob(&digest) {
+    Ok(bytes) => {
+      let mime = safe_blob_mime(q.mime.as_deref());
+      let mut headers = HeaderMap::new();
+      headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+      headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+      );
+      headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
+      );
+      headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+      );
+      (headers, bytes).into_response()
+    }
+    Err(_) => (StatusCode::NOT_FOUND, "Blob not found").into_response(),
   }
 }
 
@@ -512,6 +701,10 @@ async fn api_blob_png(
     Ok(bytes) => {
       let mut headers = HeaderMap::new();
       headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+      headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+      );
       headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
@@ -575,7 +768,15 @@ async fn api_events_sse(
       let next = *revisions.borrow_and_update();
       if revision != next {
         revision = next;
-        if tx.send(Ok(Event::default().event("project-changed").data(next.to_string()))).await.is_err() {
+        if tx
+          .send(Ok(
+            Event::default()
+              .event("project-changed")
+              .data(next.to_string()),
+          ))
+          .await
+          .is_err()
+        {
           return;
         }
       }
@@ -610,11 +811,7 @@ async fn api_events_sse(
 
 fn serve_static_asset(state: &ViewerState, rel: &str) -> Response {
   let clean = rel.trim_start_matches('/');
-  let target = if clean.is_empty() {
-    "index.html"
-  } else {
-    clean
-  };
+  let target = if clean.is_empty() { "index.html" } else { clean };
   if target.contains("..") || target.contains('\\') {
     return (StatusCode::BAD_REQUEST, "Invalid asset path").into_response();
   }
@@ -631,10 +828,21 @@ fn serve_static_asset(state: &ViewerState, rel: &str) -> Response {
 
   let Some(bytes) = bytes else {
     if is_html_route {
+      let web_dir = state
+        .web_dist_dir
+        .parent()
+        .map(crate::engine::clean_display_path)
+        .unwrap_or_else(|| "web".into());
+      let html_body = format!(
+        "<!doctype html><html><body style='background:#0f1720;color:#e6f1f8;font-family:sans-serif;padding:32px'>\
+         <h2>Artflow UI assets not built yet</h2>\
+         <p>Run <code>npm --prefix {web_dir} install &amp;&amp; npm --prefix {web_dir} run build</code>, then refresh.</p>\
+         </body></html>"
+      );
       return (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        "<!doctype html><html><body style='background:#0f1720;color:#e6f1f8;font-family:sans-serif;padding:32px'><h2>Artflow UI assets not built yet</h2><p>Run <code>npm --prefix artflow/web install &amp;&amp; npm --prefix artflow/web run build</code>, then refresh.</p></body></html>",
+        html_body,
       )
         .into_response();
     }
@@ -642,8 +850,6 @@ fn serve_static_asset(state: &ViewerState, rel: &str) -> Response {
   };
 
   if is_html_route {
-    // Inject the per-launch session token into index.html so only the same-origin browser page
-    // can invoke POST /api/v1/run.
     let html_str = String::from_utf8_lossy(&bytes);
     let meta_tag = format!(
       "<meta name=\"artflow-session\" content=\"{}\" />",
@@ -693,15 +899,15 @@ pub fn build_router(
   store: Store,
   web_dist_dir: PathBuf,
 ) -> Router {
-  build_router_with_secret(manifest_path, registry, store, web_dist_dir, None)
+  build_router_with_secrets(manifest_path, registry, store, web_dist_dir, SecretStore::new())
 }
 
-pub fn build_router_with_secret(
+pub fn build_router_with_secrets(
   manifest_path: PathBuf,
   registry: Arc<NodeRegistry>,
   store: Store,
   web_dist_dir: PathBuf,
-  gemini_api_key: Option<String>,
+  secrets: SecretStore,
 ) -> Router {
   let state = Arc::new(ViewerState {
     watch: ProjectWatch::start(manifest_path.clone(), registry.clone(), store.root()),
@@ -711,11 +917,14 @@ pub fn build_router_with_secret(
     web_dist_dir,
     run_lock: Arc::new(tokio::sync::Mutex::new(())),
     session_token: Uuid::new_v4().simple().to_string(),
-    gemini_api_key,
+    secrets,
   });
 
   Router::new()
     .route("/api/v1/project", get(api_project))
+    .route("/api/v1/nodes/ui", get(api_nodes_ui_manifest))
+    .route("/api/v1/nodes/ui/{id}/index.js", get(api_nodes_ui_js))
+    .route("/api/v1/nodes/ui/{id}/styles.css", get(api_nodes_ui_css))
     .route("/api/v1/run", post(api_run_node))
     .route(
       "/api/v1/pipelines/{pipeline_id}/nodes/{node_id}/source",
@@ -730,6 +939,7 @@ pub fn build_router_with_secret(
       "/api/v1/pipelines/{pipeline_id}/nodes/{node_id}/source-png",
       get(api_source_png),
     )
+    .route("/api/v1/blobs/{digest}", get(api_blob_raw))
     .route("/api/v1/blobs/{digest}/png", get(api_blob_png))
     .route("/api/v1/blobs/{digest}/text", get(api_blob_text))
     .route("/api/v1/events", get(api_events_sse))
@@ -739,13 +949,14 @@ pub fn build_router_with_secret(
     .with_state(state)
 }
 
-pub fn default_web_dist_dir(repo_root: &std::path::Path) -> PathBuf {
-  if let Ok(env_dir) = std::env::var("ARTFLOW_WEB_DIST") {
-    return PathBuf::from(env_dir);
+pub fn default_web_dist_dir(explicit: Option<PathBuf>) -> PathBuf {
+  if let Some(dir) = explicit {
+    return dir;
   }
-  let repo_dist = repo_root.join("artflow").join("web").join("dist");
-  if repo_dist.is_dir() {
-    return repo_dist;
+  if let Ok(env_dir) = std::env::var("ARTFLOW_WEB_DIST")
+    && !env_dir.trim().is_empty()
+  {
+    return PathBuf::from(env_dir);
   }
   PathBuf::from(env!("CARGO_MANIFEST_DIR"))
     .join("web")
@@ -757,16 +968,17 @@ pub fn serve_viewer(
   registry: Arc<NodeRegistry>,
   store: Store,
   preferred_port: u16,
-  gemini_api_key: Option<String>,
+  web_dist_override: Option<PathBuf>,
+  secrets: SecretStore,
 ) -> Result<()> {
-  let paid_armed = gemini_api_key.is_some();
-  let web_dist = default_web_dist_dir(&project.repo_root);
-  let router = build_router_with_secret(
+  let armed = secrets.available_names();
+  let web_dist = default_web_dist_dir(web_dist_override);
+  let router = build_router_with_secrets(
     project.manifest_path.clone(),
     registry,
     store,
     web_dist,
-    gemini_api_key,
+    secrets,
   );
   let rt = tokio::runtime::Builder::new_multi_thread()
     .enable_all()
@@ -787,11 +999,11 @@ pub fn serve_viewer(
     println!("Artflow viewer running at http://{bound}");
     println!("Worktree: {}", project.repo_root.display());
     println!(
-      "Paid Google Gemini execution from UI: {}",
-      if paid_armed {
-        "ARMED (in-memory secret)"
+      "Armed provider secrets: {}",
+      if armed.is_empty() {
+        "none (paid execution disabled)".into()
       } else {
-        "disabled (no key supplied)"
+        armed.join(", ")
       }
     );
     println!("Press Ctrl+C to stop.");

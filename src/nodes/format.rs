@@ -1,7 +1,81 @@
 use crate::{
-  ArtflowError, ExecutionClass, LocalNode, NodeContext, NodeDescriptor, NodeOutput, Result,
-  SocketSpec, Value, ValueType,
+  ArtflowError, ExecutionClass, LocalNode, NodeContext, NodeDescriptor, NodeOutput, NodePack,
+  NodeRegistry, Result, SocketSpec, Value, ValueType,
 };
+use serde_json::json;
+
+pub struct TextValueNode;
+
+impl LocalNode for TextValueNode {
+  fn descriptor(&self) -> NodeDescriptor {
+    NodeDescriptor {
+      type_id: "text.value@1".into(),
+      title: "Text".into(),
+      category: "Text".into(),
+      execution_class: ExecutionClass::Local,
+      inputs: vec![],
+      outputs: vec![SocketSpec::required("text", ValueType::Text)],
+    }
+  }
+
+  fn live_preview(&self) -> bool {
+    true
+  }
+
+  fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
+    let raw = ctx.param_str("text")?;
+    let normalized = raw.replace("\r\n", "\n");
+    let bytes = normalized.len();
+    Ok(
+      NodeOutput::single("text", Value::Text(normalized))
+        .with_metric("bytes", json!(bytes)),
+    )
+  }
+}
+
+pub struct TextConcatNode;
+
+impl LocalNode for TextConcatNode {
+  fn descriptor(&self) -> NodeDescriptor {
+    NodeDescriptor {
+      type_id: "text.concat@1".into(),
+      title: "Concat Text".into(),
+      category: "Text".into(),
+      execution_class: ExecutionClass::Local,
+      inputs: vec![SocketSpec::required(
+        "parts",
+        ValueType::List(Box::new(ValueType::Text)),
+      )],
+      outputs: vec![SocketSpec::required("text", ValueType::Text)],
+    }
+  }
+
+  fn live_preview(&self) -> bool {
+    true
+  }
+
+  fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
+    let sep = ctx
+      .param("separator")
+      .and_then(serde_json::Value::as_str)
+      .unwrap_or("\n\n");
+    let list = ctx.input("parts")?.as_list()?;
+    let mut joined = String::new();
+    for (i, item) in list.iter().enumerate() {
+      let s = item.as_text()?.trim();
+      if i > 0 && !s.is_empty() && !joined.is_empty() {
+        joined.push_str(sep);
+      }
+      joined.push_str(s);
+    }
+    let bytes = joined.len();
+    Ok(
+      NodeOutput::single("text", Value::Text(joined))
+        .with_metric("parts", json!(list.len()))
+        .with_metric("bytes", json!(bytes)),
+    )
+  }
+}
 
 pub struct FormatString;
 
@@ -11,6 +85,18 @@ fn valid_name(name: &str) -> bool {
     && name
       .bytes()
       .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn format_json_scalar(
+  name: &str,
+  json: &serde_json::Value,
+  error: &impl Fn(String) -> ArtflowError,
+) -> Result<String> {
+  match json {
+    serde_json::Value::String(s) => Ok(s.clone()),
+    serde_json::Value::Number(_) | serde_json::Value::Bool(_) => Ok(json.to_string()),
+    _ => Err(error(format!("Select a scalar params value for '{name}'"))),
+  }
 }
 
 impl LocalNode for FormatString {
@@ -27,8 +113,12 @@ impl LocalNode for FormatString {
 
   fn accepts_named_input(&self, name: &str, ty: &ValueType) -> bool {
     valid_name(name)
-      && (matches!(ty, ValueType::Text | ValueType::Scalar)
-        || matches!(ty,ValueType::Struct(kind) if kind=="yaml"))
+      && (matches!(ty, ValueType::Text | ValueType::Scalar | ValueType::Params)
+        || matches!(ty, ValueType::Struct(kind) if kind == "yaml"))
+  }
+
+  fn live_preview(&self) -> bool {
+    true
   }
 
   fn execute(&self, ctx: &NodeContext<'_>) -> Result<NodeOutput> {
@@ -40,7 +130,10 @@ impl LocalNode for FormatString {
     let optional = match ctx.params.get("optional") {
       None => &[][..],
       Some(serde_json::Value::Array(names))
-        if names.iter().all(|v| v.as_str().is_some_and(valid_name)) => names.as_slice(),
+        if names.iter().all(|v| v.as_str().is_some_and(valid_name)) =>
+      {
+        names.as_slice()
+      }
       _ => return Err(error("Expected a list of optional placeholder names".into())),
     };
     // Scan only the original template. Braces in substituted text are literal.
@@ -70,19 +163,13 @@ impl LocalNode for FormatString {
         };
         continue;
       }
-      match value.ok_or_else(|| error(format!("No input connected for '{{{{{name}}}}}'")))?
-      {
+      match value.ok_or_else(|| error(format!("No input connected for '{{{{{name}}}}}'")))? {
         Value::Text(s) => text.push_str(s.trim()),
         Value::Scalar(v) => text.push_str(&v.to_string()),
+        Value::Params(val) => text.push_str(&format_json_scalar(name, val, &error)?),
         Value::Struct {
           type_name, json, ..
-        } if type_name == "yaml" => match json {
-          serde_json::Value::String(s) => text.push_str(s),
-          serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
-            text.push_str(&json.to_string())
-          }
-          _ => return Err(error(format!("Select a scalar YAML value for '{name}'"))),
-        },
+        } if type_name == "yaml" => text.push_str(&format_json_scalar(name, json, &error)?),
         _ => return Err(error(format!("Cannot format input '{name}' as text"))),
       }
       rest = after;
@@ -95,6 +182,20 @@ impl LocalNode for FormatString {
   }
 }
 
+pub struct TextPack;
+
+impl NodePack for TextPack {
+  fn id(&self) -> &'static str {
+    "text"
+  }
+
+  fn register(&self, registry: &mut NodeRegistry) {
+    registry.register_local(TextValueNode);
+    registry.register_local(TextConcatNode);
+    registry.register_local(FormatString);
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -104,14 +205,7 @@ mod tests {
     let inputs = BTreeMap::from([
       ("template".into(), Value::Text(template.into())),
       ("label".into(), Value::Text("  {{color}}  ".into())),
-      (
-        "color".into(),
-        Value::Struct {
-          type_name: "yaml".into(),
-          json: "#123456".into(),
-          payload: vec![],
-        },
-      ),
+      ("color".into(), Value::Params("#123456".into())),
       ("empty".into(), Value::Text("  ".into())),
       ("scale".into(), Value::Scalar(1.5)),
     ]);
@@ -133,7 +227,10 @@ mod tests {
 
   #[test]
   fn optional_paragraphs_leave_no_separator_when_blank_or_unconnected() {
-    assert_eq!(render("First\n\n{{empty}}\n\n{{extra}}\n\nLast").unwrap(), "First\n\nLast");
+    assert_eq!(
+      render("First\n\n{{empty}}\n\n{{extra}}\n\nLast").unwrap(),
+      "First\n\nLast"
+    );
     assert_eq!(render("{{extra}}\n\nLast").unwrap(), "Last");
     assert_eq!(render("a{{empty}} b").unwrap(), "a b");
   }
