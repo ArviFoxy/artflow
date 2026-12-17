@@ -14,7 +14,7 @@ use std::io::{self, IsTerminal, Write};
 use uuid::Uuid;
 
 pub const GOOGLE_IMAGE_NODE_TYPE: &str = "google.generate_image@1";
-pub const DEFAULT_HOURLY_CALL_LIMIT: usize = 12;
+pub const DEFAULT_HOURLY_CALL_LIMIT: usize = 30;
 
 pub fn register_provider_descriptors(registry: &mut NodeRegistry) {
   registry.register_builtin_descriptor(NodeDescriptor {

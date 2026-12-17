@@ -329,7 +329,7 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
     expected_request_digest: prep1.request_digest.clone(),
     max_requests: 1,
     require_tty: false,
-    hourly_limit: 12,
+    hourly_limit: artflow::engine::default_hourly_limit(),
   };
   assert!(generate_paid_target(&project, &reg, &store, "emblem:candidate", &bad_opts, &fake).is_err());
   assert_eq!(fake.call_count(), 0);
@@ -341,7 +341,7 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
     expected_request_digest: prep1.request_digest.clone(),
     max_requests: 1,
     require_tty: true,
-    hourly_limit: 12,
+    hourly_limit: artflow::engine::default_hourly_limit(),
   };
   let tty_err = generate_paid_target(&project, &reg, &store, "emblem:candidate", &tty_opts, &fake)
     .unwrap_err()
@@ -356,7 +356,7 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
     expected_request_digest: prep1.request_digest.clone(),
     max_requests: 1,
     require_tty: false,
-    hourly_limit: 12,
+    hourly_limit: artflow::engine::default_hourly_limit(),
   };
   let att1 = generate_paid_target(&project, &reg, &store, "emblem:candidate", &ok_opts, &fake).unwrap();
   assert_eq!(att1.outcome, AttemptOutcome::Succeeded);
