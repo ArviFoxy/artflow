@@ -34,8 +34,14 @@ Both sides read and write the **same files in Git**:
 - When you want hands-on creative control — dialing a color in the OKLCH Color
   Studio, dragging a 3D light direction dial or numeric slider, tweaking prompt
   wording directly on a card, triggering a local or paid run, or flipping
-  through visual history — you do it right in the UI. Saving an edit in the UI
-  writes a clean Git commit, so the AI immediately sees the updated inputs too.
+  through visual history — you do it right in the UI.
+- **UI saves commit directly to Git while you work:** Clicking **Save & commit**
+  in the canvas writes the updated YAML/text file and creates a real Git commit
+  on the active branch. The user may tune colors, prompts, or parameters in the
+  UI at any point — even while the agent is working on another part of the
+  pipeline — so `HEAD` and parameter files on disk can advance underneath an
+  agent session. Be aware that this happens routinely: re-read files or check
+  `git log` / `git status` before modifying shared files or committing.
 
 ### Why Artflow is shaped this way
 
@@ -48,9 +54,7 @@ Both sides read and write the **same files in Git**:
   prompts, and visual constants through `core.load_yaml@1` (with `key:` to
   isolate per-asset entries) and `core.load_text@1` turns them into live
   editable cards on the canvas. Tweaking them needs no Rust recompilation, and
-  editing one item leaves sibling branches cached. Keeping the user's tuned
-  palettes and prompt phrasing intact unless they ask to change them keeps this
-  back-and-forth smooth.
+  editing one item leaves sibling branches cached.
 - **Paid generation is human-triggered and pinned:** Hosted image models cost
   money and produce a different sample on each call. Artflow separates offline
   preparation (`artflow prepare`, which builds local inputs and freezes the
@@ -123,9 +127,9 @@ artflow view --port 8192
   `preview_open` targeting port `8192`), opening the viewer there puts chat and
   canvas side by side automatically; otherwise share `http://127.0.0.1:8192` so
   the user can place it next to their editor.
-- When the user wants to run paid nodes from the UI, pass a named secret file
-  (`--secret google=<path>` or `--secret openai=<path>`) using the tool's
-  secure secret mechanism rather than pasting keys into chat or tracked files.
+- When the user wants to run paid nodes from the UI, launch with a named secret
+  file (`--secret google=<path>` or `--secret openai=<path>`); secrets stay in
+  memory for the viewer session and are never persisted or logged.
 
 ### 4. Orient the user in the live canvas
 
