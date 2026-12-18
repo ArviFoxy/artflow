@@ -2,7 +2,7 @@
 
 Declarative, Git-backed art pipeline engine in Rust with a live Lit/TypeScript node canvas.
 
-Recipes, prompts, palettes, and parameters live in Git. Deterministic local nodes execute offline into a content-addressed cache; paid image-generation providers require explicit human confirmation and lockfile pinning so every published asset stays reproducible offline.
+Recipes, prompts, palettes, and parameters live in Git. Deterministic local nodes execute offline into a content-addressed cache; paid image-generation providers require explicit credentials, opt-in flags, and lockfile pinning, report estimated USD costs in console/JSON/UI, and keep every published asset reproducible offline.
 
 See [DESIGN.md](DESIGN.md) for the full architecture and anti-shortcut invariants.
 
@@ -42,14 +42,16 @@ Pass `--manifest <path/to/artflow.yml>` (or run inside a directory with an ances
 - `artflow diff <run-a> <run-b> [--sheet]` — compare two runs and optionally render a visual diff sheet.
 - `artflow history [pipeline]` / `artflow inspect <id>` — inspect recorded runs and paid attempts.
 - `artflow view [--port <n>] [--secret NAME=PATH ...] [--web-dist <dir>]` — serve the loopback node canvas.
-- `artflow prepare <target>` — build local dependencies offline and freeze a paid provider request receipt.
-- `artflow generate <target> --allow-paid-generation --prep <id> --request <digest> --max-requests 1 [--secret NAME=PATH]` — interactive human-only paid dispatch.
+- `artflow prepare <target> [--json]` — build local dependencies offline, freeze a paid provider request receipt, and report its pre-flight cost estimate.
+- `artflow generate <target> --allow-paid-generation --prep <id> --request <digest> --max-requests 1 [--max-cost-usd <usd>] [--secret NAME=PATH] [--json]` — execute one prepared paid generation and report modality token usage + estimated USD cost.
 - `artflow pin <target> --attempt <id>` — pin an archived paid output into `artflow.lock` + `originals/`.
 - `artflow export <target> --locked` / `artflow verify --locked --offline` — publish and verify owned outputs.
 
-### Named secrets
+### Named secrets & spend guardrails
 
-Providers declare their required secret name (for example `google` or `openai`). Supply secrets via repeatable `--secret NAME=PATH` flags or `ARTFLOW_HUMAN_<NAME>_KEY` environment variables (`--gemini-key-file` and `ARTFLOW_HUMAN_GEMINI_API_KEY` remain accepted as aliases for `google`). Secrets are never persisted and are automatically redacted from archived provider errors.
+Providers declare their required secret name (for example `google` or `openai`). Supply secrets via repeatable `--secret NAME=PATH` flags (on both `artflow view` and `artflow generate`) or `ARTFLOW_SECRET_<NAME>` environment variables (`--gemini-key-file`, `ARTFLOW_HUMAN_<NAME>_KEY`, and `ARTFLOW_HUMAN_GEMINI_API_KEY` remain accepted as backwards-compatible aliases). Ambient `OPENAI_API_KEY` / `GEMINI_API_KEY` env vars are never read implicitly. Secrets are never persisted and are automatically redacted from archived provider errors.
+
+Per-model standard-tier token rates are centralized in `src/provider/pricing.rs`. Paid runs log exact provider-reported modality tokens and estimated USD cost in CLI output, `--json`, and the viewer UI. Optional `--max-cost-usd <usd>` and `ARTFLOW_MAX_HOURLY_USD` caps are enforced strictly pre-flight (never aborting mid-flight or discarding a paid artifact).
 
 ## Standard node library
 

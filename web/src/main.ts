@@ -1,4 +1,5 @@
 import { backgrounds, panImage, showDimensions } from './image-comparison';
+import { formatUsageSummary, formatUsd } from './cost';
 import './run-history';
 import { draftActions } from './draft-actions';
 import './source-editor';
@@ -603,6 +604,7 @@ export class ArtflowApp extends LitElement {
     const paid = node.execution_class === 'provider';
     const prompt = this.promptFor(node);
     if (paid && (!this.secretAvailable(node) || prompt === undefined)) return;
+    let completedAttempt: AttemptRecord | undefined;
     const send: SendRun = async (command) => {
       const res = await fetch('/api/v1/run', {
         method: 'POST',
@@ -617,6 +619,7 @@ export class ArtflowApp extends LitElement {
         ? await res.json()
         : { error: await res.text() };
       if (!res.ok) throw Error(data.error ?? 'Could not run this node');
+      if (data.attempt) completedAttempt = data.attempt;
       return data;
     };
     const selected = () =>
@@ -634,8 +637,14 @@ export class ArtflowApp extends LitElement {
         paid ? { model: String(node.params.model ?? ''), prompt: prompt! } : undefined
       );
       if (selected()) {
-        this.runMessage =
-          run.status === 'succeeded' ? 'Run complete' : (run.nodes[node.id]?.error ?? run.status);
+        if (run.status === 'succeeded') {
+          const est = completedAttempt?.cost_estimate;
+          this.runMessage = est
+            ? `Run complete · est. ${formatUsd(est.estimated_usd)}`
+            : 'Run complete';
+        } else {
+          this.runMessage = run.nodes[node.id]?.error ?? run.status;
+        }
       }
     } catch (error) {
       if (selected()) this.runMessage = String(error);
@@ -657,6 +666,10 @@ export class ArtflowApp extends LitElement {
     const running = [...this.runningNodes.values()].some(target => sameNode(target, pipe.id, node.id));
     const waiting = sameNode(this.pendingRun, this.selectedPipeline, node.id);
     const attempt = paid ? this.lastAttempt(node) : undefined;
+    const preflightCost = paid
+      ? this.project?.node_cost_estimates?.[pipe.id]?.[node.id]
+      : undefined;
+    const modelName = String(node.params.model ?? '');
     const unknown = attempt?.outcome === 'unknown';
     const pending = attempt?.outcome === 'dispatched';
     const prior = !!this.previews[node.id];
@@ -665,6 +678,13 @@ export class ArtflowApp extends LitElement {
       !!this.pendingRun || running || !hasSecret || noPrompt;
     const label = !paid ? 'Run node' : unknown ? 'Send another paid request'
       : !hasSecret ? 'Generate' : `Generate${prior ? ' again' : ''} · 1 paid request`;
+    const costHint = !paid
+      ? ''
+      : preflightCost
+        ? `Est. ~${formatUsd(preflightCost.estimated_usd)} / request · ${preflightCost.matched_model}`
+        : modelName
+          ? `Pricing unavailable for ${modelName}`
+          : '';
     return html`
       ${unknown || pending ? html`<div class="paid-warning" role="alert">
         <strong>${unknown ? 'Request outcome unknown' : 'Request dispatched'}</strong>
@@ -684,7 +704,9 @@ export class ArtflowApp extends LitElement {
         ${label}
       </button>
       ${!paid ? html`<p class="run-hint">Refreshes stale or missing inputs.</p>`
-        : prior ? html`<p class="run-hint">Previous samples stay in History.</p>` : nothing}
+        : html`<p class="run-hint cost-hint">
+            ${costHint}${prior ? `${costHint ? ' · ' : ''}Previous samples stay in History.` : ''}
+          </p>`}
       ${!unknown && (running || waiting || this.runMessage)
         ? html`<p role="status">${running ? 'Running…' : waiting ? 'Preparing…' : this.runMessage}</p>`
         : nothing}
@@ -1072,9 +1094,32 @@ ${this.promptFor(node) ?? 'No recorded prompt'}</pre
           ? html`<span class="status-chip ${rec.status}">${rec.status.replace('_', ' ')}</span>`
           : nothing}
         <p>${node.uses} ${rec ? `· ${rec.elapsed_ms} ms` : ''}</p>
+        ${(() => {
+          const att = node.execution_class === 'provider' ? this.lastAttempt(node) : undefined;
+          if (!att) return nothing;
+          const usageLine = formatUsageSummary(att.usage);
+          const costLine = att.cost_estimate
+            ? `Est. ${formatUsd(att.cost_estimate.estimated_usd)} (${att.cost_estimate.matched_model})`
+            : att.outcome === 'unknown' || att.outcome === 'dispatched'
+              ? 'Maybe billed'
+              : att.outcome === 'succeeded'
+                ? 'Cost unknown'
+                : '';
+          if (!costLine && !usageLine) return nothing;
+          return html`<p class="run-meta">${costLine}${costLine && usageLine ? ' · ' : ''}${usageLine}</p>`;
+        })()}
         <pre class="code-block">
 ${JSON.stringify(
-          { parameters: node.params, metrics: rec?.metrics, changes: rec?.change_reasons },
+          {
+            parameters: node.params,
+            metrics: rec?.metrics,
+            changes: rec?.change_reasons,
+            usage: node.execution_class === 'provider' ? this.lastAttempt(node)?.usage ?? undefined : undefined,
+            cost_estimate:
+              node.execution_class === 'provider'
+                ? this.lastAttempt(node)?.cost_estimate ?? undefined
+                : undefined,
+          },
           null,
           2
         )}</pre

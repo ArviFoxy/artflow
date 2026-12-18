@@ -1,5 +1,8 @@
 use crate::error::{ArtflowError, Result};
 use crate::graph::{Diagnostic, ResolvedPipeline};
+use crate::provider::{
+  CostEstimate, ProviderUsage, estimate_cost_from_usage, estimate_preflight_cost, google, openai,
+};
 use crate::value::{
   AssetData, ColorSpace, ImageData, StoredValueMeta, Value, canonical_json_bytes, sha256_hex,
 };
@@ -106,6 +109,8 @@ pub struct PrepRecord {
   pub params: BTreeMap<String, serde_json::Value>,
   pub matching_attempts: Vec<String>,
   pub price_note: String,
+  #[serde(default)]
+  pub estimated_cost: Option<CostEstimate>,
   pub run_id: String,
 }
 
@@ -145,6 +150,12 @@ pub struct AttemptRecord {
   pub raw_response_blob_sha256: Option<String>,
   pub provider_request_id: Option<String>,
   pub returned_model: Option<String>,
+  #[serde(default)]
+  pub usage: Option<ProviderUsage>,
+  #[serde(default)]
+  pub cost_estimate: Option<CostEstimate>,
+  #[serde(default)]
+  pub preflight_cost_estimate: Option<CostEstimate>,
   pub error: Option<String>,
 }
 
@@ -590,9 +601,65 @@ impl Store {
     Ok(out)
   }
 
+  /// Lazily fills missing preparation links, token usage (from archived raw response blobs),
+  /// and estimated USD cost on older or un-enriched attempt records.
+  pub fn enrich_attempt(&self, attempt: &mut AttemptRecord) {
+    if attempt.preparation_run_id.is_none() {
+      attempt.preparation_run_id = self.preparation_run_id(attempt);
+    }
+    if attempt.usage.is_none()
+      && attempt.outcome == AttemptOutcome::Succeeded
+      && let Some(raw_sha) = &attempt.raw_response_blob_sha256
+      && let Ok(bytes) = self.get_blob(raw_sha)
+      && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+      attempt.usage = match attempt.provider.as_str() {
+        "google" => google::parse_usage_from_json(&parsed),
+        "openai" => openai::parse_usage_from_json(&parsed),
+        _ => google::parse_usage_from_json(&parsed)
+          .or_else(|| openai::parse_usage_from_json(&parsed)),
+      };
+    }
+    if attempt.cost_estimate.is_none()
+      && let Some(usage) = &attempt.usage
+    {
+      attempt.cost_estimate = estimate_cost_from_usage(&attempt.model, usage).or_else(|| {
+        attempt
+          .returned_model
+          .as_deref()
+          .and_then(|m| estimate_cost_from_usage(m, usage))
+      });
+    }
+    if attempt.preflight_cost_estimate.is_none()
+      && matches!(
+        attempt.outcome,
+        AttemptOutcome::Unknown | AttemptOutcome::Dispatched
+      )
+    {
+      attempt.preflight_cost_estimate = estimate_preflight_cost(
+        &attempt.model,
+        0,
+        attempt.input_image_sha256s.len(),
+        &attempt.params,
+      );
+    }
+  }
+
+  pub fn list_attempts_enriched(
+    &self,
+    pipeline_filter: Option<&str>,
+  ) -> Result<Vec<AttemptRecord>> {
+    let mut attempts = self.list_attempts(pipeline_filter)?;
+    for att in &mut attempts {
+      self.enrich_attempt(att);
+    }
+    Ok(attempts)
+  }
+
   pub fn find_attempt(&self, attempt_id: &str) -> Result<Option<AttemptRecord>> {
-    for att in self.list_attempts(None)? {
+    for mut att in self.list_attempts(None)? {
       if att.attempt_id == attempt_id || att.attempt_id.starts_with(attempt_id) {
+        self.enrich_attempt(&mut att);
         return Ok(Some(att));
       }
     }

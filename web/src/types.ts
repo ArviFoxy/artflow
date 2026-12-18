@@ -128,6 +128,38 @@ export interface RunRecord {
   materialized_outputs: Record<string, string>;
 }
 
+export interface ProviderUsage {
+  input_text_tokens?: number;
+  input_image_tokens?: number;
+  cached_input_tokens?: number;
+  output_text_tokens?: number;
+  output_image_tokens?: number;
+  thoughts_tokens?: number;
+  total_tokens?: number;
+}
+
+export interface CostEstimate {
+  estimated_usd: number;
+  rate_as_of: string;
+  matched_model: string;
+  input_text_usd: number;
+  input_image_usd: number;
+  output_text_usd: number;
+  output_image_usd: number;
+}
+
+export interface SpendSummary {
+  last_1h_usd: number;
+  last_1h_calls: number;
+  last_24h_usd: number;
+  last_24h_calls: number;
+  total_usd: number;
+  total_calls: number;
+  unknown_cost_calls: number;
+  maybe_billed_calls: number;
+  rate_as_of: string;
+}
+
 export interface PrepRecord {
   prep_id: string;
   confirm_code: string;
@@ -143,6 +175,7 @@ export interface PrepRecord {
   input_image_sha256s: string[];
   matching_attempts: string[];
   price_note: string;
+  estimated_cost?: CostEstimate | null;
   run_id: string;
 }
 
@@ -162,6 +195,9 @@ export interface AttemptRecord {
   request_digest: string;
   input_image_sha256s: string[];
   output_png_sha256: string | null;
+  usage?: ProviderUsage | null;
+  cost_estimate?: CostEstimate | null;
+  preflight_cost_estimate?: CostEstimate | null;
   error: string | null;
 }
 
@@ -193,6 +229,7 @@ export interface ProjectPayload {
   paid_enabled: boolean;
   source_keys: Record<string, Record<string, string>>;
   node_previews: Record<string, Record<string, ContentPreview>>;
+  node_cost_estimates?: Record<string, Record<string, CostEstimate>>;
   project_id: string;
   default_target: string | null;
   owned_dirs: string[];

@@ -1,22 +1,38 @@
 pub mod google;
 pub mod openai;
+pub mod pricing;
+
+pub use pricing::{
+  CostEstimate, MODEL_PRICING, ModelPricing, PRICING_AS_OF, ProviderUsage, SpendSummary,
+  estimate_cost_from_usage, estimate_preflight_cost, format_preflight_price_note, format_usd,
+  lookup_model_pricing, summarize_spend,
+};
 
 use crate::error::{ArtflowError, Result};
 use crate::graph::{LoadedProject, NodeDescriptor, NodePack, NodeRegistry, ResolvedNode};
-use crate::store::{AttemptOutcome, AttemptRecord, PrepRecord, Store};
+use crate::store::{AttemptOutcome, AttemptRecord, Store};
 use crate::value::{ImageData, Value};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Write};
 use uuid::Uuid;
 
 pub const GOOGLE_IMAGE_NODE_TYPE: &str = "google.generate_image@1";
 pub const OPENAI_IMAGE_NODE_TYPE: &str = "openai.generate_image@1";
 pub const DEFAULT_HOURLY_CALL_LIMIT: usize = 30;
+/// Optional environment variable capping rolling 60-minute estimated USD spend (pre-flight only).
+pub const HOURLY_USD_LIMIT_ENV: &str = "ARTFLOW_MAX_HOURLY_USD";
 /// Upper bound on HTTP response bytes read from external image providers (base64 PNGs can exceed ureq's 10 MB default).
 pub(crate) const MAX_PROVIDER_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reads optional `ARTFLOW_MAX_HOURLY_USD` rolling spend cap.
+pub fn env_hourly_usd_limit() -> Option<f64> {
+  std::env::var(HOURLY_USD_LIMIT_ENV)
+    .ok()
+    .and_then(|raw| raw.trim().parse::<f64>().ok())
+    .filter(|v| v.is_finite() && *v > 0.0)
+}
 
 /// In-memory named secrets owned exclusively by the engine / interactive viewer.
 #[derive(Debug, Clone, Default)]
@@ -48,8 +64,8 @@ impl SecretStore {
   }
 
   /// Resolves a secret from the in-memory store, optionally falling back to
-  /// `ARTFLOW_HUMAN_<NAME>_KEY` (and legacy `ARTFLOW_HUMAN_GEMINI_API_KEY` for `"google"`)
-  /// when running from an interactive human terminal.
+  /// `ARTFLOW_SECRET_<NAME>` (and legacy `ARTFLOW_HUMAN_<NAME>_KEY` /
+  /// `ARTFLOW_HUMAN_GEMINI_API_KEY` aliases) when CLI env fallback is enabled.
   pub fn resolve_with_env(&self, name: &str, allow_env: bool) -> Option<String> {
     if let Some(val) = self.get(name) {
       return Some(val.to_string());
@@ -58,11 +74,15 @@ impl SecretStore {
       return None;
     }
     let normalized = name.to_ascii_uppercase().replace('-', "_");
-    let primary_env = format!("ARTFLOW_HUMAN_{normalized}_KEY");
-    if let Ok(v) = std::env::var(&primary_env)
-      && !v.trim().is_empty()
-    {
-      return Some(v.trim().to_string());
+    for candidate in [
+      format!("ARTFLOW_SECRET_{normalized}"),
+      format!("ARTFLOW_HUMAN_{normalized}_KEY"),
+    ] {
+      if let Ok(v) = std::env::var(&candidate)
+        && !v.trim().is_empty()
+      {
+        return Some(v.trim().to_string());
+      }
     }
     if name.eq_ignore_ascii_case("google")
       && let Ok(v) = std::env::var(google::HUMAN_API_KEY_ENV)
@@ -111,6 +131,8 @@ pub struct ProviderResponse {
   pub raw_response_bytes: Vec<u8>,
   pub provider_request_id: Option<String>,
   pub returned_model: Option<String>,
+  #[serde(default)]
+  pub usage: Option<ProviderUsage>,
 }
 
 #[derive(Debug)]
@@ -208,55 +230,22 @@ pub fn freeze_provider_request(
   google::freeze_google_request(node, prompt_text, input_images)
 }
 
-/// Interactive confirmation gate for real human CLI execution.
-pub fn require_human_tty_confirmation(prep: &PrepRecord) -> Result<()> {
-  if !io::stdin().is_terminal() {
-    return Err(ArtflowError::PaidBlocked(
-      "Paid generation requires a real interactive terminal (non-TTY / agent shells are blocked). \
-       Run `artflow prepare` from an agent, then run `artflow generate` yourself in an interactive terminal."
-        .into(),
-    ));
-  }
-  eprintln!("\n=== PAID GENERATION CONFIRMATION ===");
-  eprintln!("Target:         {}:{}", prep.pipeline_id, prep.target);
-  eprintln!("Provider/Model: {} / {}", prep.provider, prep.model);
-  eprintln!("Request digest: {}", prep.request_digest);
-  eprintln!("Input images:   {}", prep.input_image_sha256s.len());
-  eprintln!("Dirty checkout: {}", prep.dirty);
-  eprintln!("Price note:     {}", prep.price_note);
-  if !prep.matching_attempts.is_empty() {
-    eprintln!(
-      "Note: {} archived attempt(s) already match this exact request: {}",
-      prep.matching_attempts.len(),
-      prep.matching_attempts.join(", ")
-    );
-  }
-  eprint!("Type `{}` to authorize 1 paid request: ", prep.confirm_code);
-  let _ = io::stderr().flush();
-  let mut line = String::new();
-  io::stdin()
-    .read_line(&mut line)
-    .map_err(|e| ArtflowError::PaidBlocked(format!("Failed to read confirmation: {e}")))?;
-  if line.trim() != prep.confirm_code {
-    return Err(ArtflowError::PaidBlocked(
-      "Confirmation code did not match; aborted before sending request".into(),
-    ));
-  }
-  Ok(())
-}
-
 /// Options for executing a single prepared paid dispatch.
 pub struct GenerateOptions {
   pub allow_paid_generation: bool,
   pub prep_id: String,
   pub expected_request_digest: String,
   pub max_requests: u32,
-  pub require_tty: bool,
   pub hourly_limit: usize,
+  /// Pre-flight-only cap on this request's estimated USD cost (never cancels or discards post-dispatch).
+  pub max_cost_usd: Option<f64>,
+  /// Pre-flight-only cap on rolling 60-minute estimated USD spend (never cancels or discards post-dispatch).
+  pub hourly_usd_limit: Option<f64>,
 }
 
 /// Executes at most one prepared paid generation through `dispatch_fn`.
-/// Writes durable `Dispatched` intent BEFORE sending, archives raw bytes even on validation error,
+/// Enforces request/cost caps strictly pre-flight (never mid-flight or post-response),
+/// writes durable `Dispatched` intent BEFORE sending, archives raw bytes even on validation error,
 /// redacts any supplied secret from errors, and records timeouts/crashes as `AttemptOutcome::Unknown`.
 pub(crate) fn dispatch_prepared_with<F>(
   project: &LoadedProject,
@@ -317,8 +306,57 @@ where
     )));
   }
 
-  if opts.require_tty {
-    require_human_tty_confirmation(preview_prep)?;
+  let preflight_cost = estimate_preflight_cost(
+    &frozen.model,
+    frozen.prompt_text.len(),
+    frozen.input_pngs.len(),
+    &frozen.params,
+  );
+
+  // Pre-flight-only cost cap checks: block strictly before consuming prep or sending any bytes.
+  if let Some(max_usd) = opts.max_cost_usd {
+    if !max_usd.is_finite() || max_usd <= 0.0 {
+      return Err(ArtflowError::PaidBlocked(format!(
+        "`--max-cost-usd` must be a positive number (got {max_usd})"
+      )));
+    }
+    match &preflight_cost {
+      None => {
+        return Err(ArtflowError::PaidBlocked(format!(
+          "Cannot enforce `--max-cost-usd {}` for model `{}` because pricing is unknown (blocked before dispatch; $0 spent)",
+          format_usd(max_usd),
+          frozen.model
+        )));
+      }
+      Some(est) if est.estimated_usd > max_usd => {
+        return Err(ArtflowError::PaidBlocked(format!(
+          "Pre-flight estimated cost {} for `{}` exceeds `--max-cost-usd {}` (blocked before dispatch; $0 spent)",
+          format_usd(est.estimated_usd),
+          est.matched_model,
+          format_usd(max_usd)
+        )));
+      }
+      Some(_) => {}
+    }
+  }
+
+  if let Some(hourly_usd) = opts.hourly_usd_limit
+    && hourly_usd.is_finite()
+    && hourly_usd > 0.0
+  {
+    let history = store.list_attempts_enriched(None)?;
+    let spend = summarize_spend(&history);
+    let projected = spend.last_1h_usd + preflight_cost.as_ref().map_or(0.0, |c| c.estimated_usd);
+    if projected > hourly_usd {
+      return Err(ArtflowError::PaidBlocked(format!(
+        "Hourly paid spend cap reached ({} in last 60m + est. {} > {} cap; blocked before dispatch, $0 spent)",
+        format_usd(spend.last_1h_usd),
+        preflight_cost
+          .as_ref()
+          .map_or_else(|| "unknown".into(), |c| format_usd(c.estimated_usd)),
+        format_usd(hourly_usd)
+      )));
+    }
   }
 
   let prep = store.consume_prep(&opts.prep_id)?;
@@ -353,6 +391,9 @@ where
     raw_response_blob_sha256: None,
     provider_request_id: None,
     returned_model: None,
+    usage: None,
+    cost_estimate: None,
+    preflight_cost_estimate: preflight_cost,
     error: None,
   };
 
@@ -375,6 +416,15 @@ where
       attempt.raw_response_blob_sha256 = Some(raw_sha);
       attempt.provider_request_id = resp.provider_request_id;
       attempt.returned_model = resp.returned_model;
+      attempt.usage = resp.usage;
+      attempt.cost_estimate = attempt.usage.as_ref().and_then(|u| {
+        estimate_cost_from_usage(&attempt.model, u).or_else(|| {
+          attempt
+            .returned_model
+            .as_deref()
+            .and_then(|m| estimate_cost_from_usage(m, u))
+        })
+      });
 
       let out_sha = store.put_blob(&resp.png_bytes)?;
       attempt.output_png_sha256 = Some(out_sha.clone());
@@ -429,6 +479,8 @@ where
       "attempt_id": attempt.attempt_id,
       "outcome": attempt.outcome,
       "output_png_sha256": attempt.output_png_sha256,
+      "usage": attempt.usage,
+      "cost_estimate": attempt.cost_estimate,
       "error": attempt.error,
     }),
   );

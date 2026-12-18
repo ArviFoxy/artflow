@@ -166,12 +166,14 @@ impl ProviderAdapter for FakeProvider {
         raw_response_bytes: format!("{{\"ok\":true,\"model\":\"{}\"}}", req.model).into_bytes(),
         provider_request_id: Some("fake-req-1".into()),
         returned_model: Some(req.model.clone()),
+        usage: None,
       }),
       FakeBehavior::InvalidPng => Ok(ProviderResponse {
         png_bytes: b"not-a-valid-png".to_vec(),
         raw_response_bytes: b"{\"corrupt\":true}".to_vec(),
         provider_request_id: Some("fake-bad-png".into()),
         returned_model: Some(req.model.clone()),
+        usage: None,
       }),
       FakeBehavior::Rejected(msg) => Err(ProviderDispatchError::Rejected {
         message: msg,
@@ -328,24 +330,28 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
     prep_id: prep1.prep_id.clone(),
     expected_request_digest: prep1.request_digest.clone(),
     max_requests: 1,
-    require_tty: false,
     hourly_limit: artflow::engine::default_hourly_limit(),
+    max_cost_usd: None,
+    hourly_usd_limit: None,
   };
   assert!(generate_paid_target(&project, &reg, &store, "emblem:candidate", &bad_opts, &fake).is_err());
   assert_eq!(fake.call_count(), 0);
 
-  let tty_opts = GenerateOptions {
+  // Unknown-pricing model refuses --max-cost-usd pre-flight without consuming prep.
+  let capped_unknown_opts = GenerateOptions {
     allow_paid_generation: true,
     prep_id: prep1.prep_id.clone(),
     expected_request_digest: prep1.request_digest.clone(),
     max_requests: 1,
-    require_tty: true,
     hourly_limit: artflow::engine::default_hourly_limit(),
+    max_cost_usd: Some(0.50),
+    hourly_usd_limit: None,
   };
-  let tty_err = generate_paid_target(&project, &reg, &store, "emblem:candidate", &tty_opts, &fake)
-    .unwrap_err()
-    .to_string();
-  assert!(tty_err.contains("interactive terminal"), "got: {tty_err}");
+  let cap_err =
+    generate_paid_target(&project, &reg, &store, "emblem:candidate", &capped_unknown_opts, &fake)
+      .unwrap_err()
+      .to_string();
+  assert!(cap_err.contains("pricing is unknown"), "got: {cap_err}");
   assert_eq!(fake.call_count(), 0);
 
   let ok_opts = GenerateOptions {
@@ -353,8 +359,9 @@ fn paid_protocol_guardrails_history_pinning_and_cache_prune() {
     prep_id: prep1.prep_id.clone(),
     expected_request_digest: prep1.request_digest.clone(),
     max_requests: 1,
-    require_tty: false,
     hourly_limit: artflow::engine::default_hourly_limit(),
+    max_cost_usd: None,
+    hourly_usd_limit: None,
   };
   let att1 = generate_paid_target(&project, &reg, &store, "emblem:candidate", &ok_opts, &fake).unwrap();
   assert_eq!(att1.outcome, AttemptOutcome::Succeeded);
@@ -1596,4 +1603,318 @@ fn wiremock_exercises_google_and_openai_http_transport_large_bodies_and_errors()
     .await
     .unwrap();
   });
+}
+
+#[test]
+fn paid_usage_cost_estimation_preflight_caps_and_post_call_preservation() {
+  use artflow::engine::generate_paid_target_with_secrets;
+  use artflow::provider::google::GoogleImageNode;
+  use artflow::provider::openai::OpenAiImageNode;
+  use artflow::provider::summarize_spend;
+  use base64::Engine as _;
+  use wiremock::matchers::{method, path};
+  use wiremock::{Mock, MockServer, ResponseTemplate};
+
+  let rt = tokio::runtime::Runtime::new().unwrap();
+  rt.block_on(async {
+    let server = MockServer::start().await;
+    let png_bytes = make_solid_png(8, 8, [64, 180, 255, 255]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+    // Google returns extra thinking tokens pushing actual cost (~$0.160) above a $0.14 pre-flight cap.
+    Mock::given(method("POST"))
+      .and(path("/v1beta/models/gemini-3-pro-image-preview:generateContent"))
+      .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        "modelVersion": "gemini-3-pro-image-preview-001",
+        "responseId": "goog-cost-1",
+        "usageMetadata": {
+          "promptTokenCount": 610,
+          "candidatesTokenCount": 1120,
+          "thoughtsTokenCount": 2000,
+          "totalTokenCount": 3730,
+          "promptTokensDetails": [
+            { "modality": "TEXT", "tokenCount": 50 },
+            { "modality": "IMAGE", "tokenCount": 560 }
+          ],
+          "candidatesTokensDetails": [
+            { "modality": "IMAGE", "tokenCount": 1120 }
+          ]
+        },
+        "candidates": [{
+          "content": { "parts": [{ "inlineData": { "mimeType": "image/png", "data": b64 } }] }
+        }]
+      })))
+      .expect(1)
+      .mount(&server)
+      .await;
+
+    Mock::given(method("POST"))
+      .and(path("/v1/images/generations"))
+      .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        "created": 1700000100,
+        "data": [{ "b64_json": b64 }],
+        "usage": {
+          "input_tokens": 40,
+          "input_tokens_details": { "text_tokens": 40, "image_tokens": 0 },
+          "output_tokens": 1056,
+          "output_tokens_details": { "text_tokens": 0, "image_tokens": 1056 },
+          "total_tokens": 1096
+        }
+      })))
+      .expect(1)
+      .mount(&server)
+      .await;
+
+    let base_uri = server.uri();
+    tokio::task::spawn_blocking(move || {
+      let tmp = TempDir::new().unwrap();
+      let repo = tmp.path();
+      fs::create_dir_all(repo.join("p")).unwrap();
+      fs::write(repo.join("p/ref.png"), &png_bytes).unwrap();
+      fs::write(
+        repo.join("p/pipeline.yml"),
+        r#"format: 1
+id: p
+nodes:
+  prompt:
+    uses: text.value@1
+    with: { text: "crisp emblem" }
+  ref_img:
+    uses: core.load_png@1
+    with: { file: ref.png }
+  g_paint:
+    uses: google.generate_image@1
+    in: { prompt: prompt.text, images: [ref_img.rgba] }
+    with: { model: gemini-3-pro-image-preview }
+  o_paint:
+    uses: openai.generate_image@1
+    in: { prompt: prompt.text }
+    with: { model: gpt-image-2.6-sunburst }
+targets:
+  g_paint: g_paint.rgba
+  o_paint: o_paint.rgba
+"#,
+      )
+      .unwrap();
+      fs::write(
+        repo.join("artflow.yml"),
+        "format: 1\nproject_id: cost-test\nsource_roots: [p]\npipelines:\n  p: p/pipeline.yml\n",
+      )
+      .unwrap();
+
+      let mut reg = artflow::default_registry();
+      reg.register_provider(GoogleImageNode::with_transport_base(&base_uri));
+      reg.register_provider(OpenAiImageNode::with_transport_base(&base_uri));
+      let project = load_project(&repo.join("artflow.yml"), &reg).unwrap();
+      let store = Store::open_at(repo.join("store")).unwrap();
+      let mut secrets = SecretStore::new();
+      secrets.insert("google", "goog-key");
+      secrets.insert("openai", "oai-key");
+
+      // 1. Prepare Google paid node and verify pre-flight cost estimate.
+      let (prep_g, _) = prepare_paid_target(&project, &reg, &store, "p:g_paint").unwrap();
+      let pre_g = prep_g.estimated_cost.as_ref().expect("preflight estimate");
+      assert!((pre_g.estimated_usd - 0.1355).abs() < 0.01, "got: {}", pre_g.estimated_usd);
+
+      // 2. Pre-flight --max-cost-usd 0.05 blocks BEFORE dispatch and keeps prep open.
+      let blocked = generate_paid_target_with_secrets(
+        &project,
+        &reg,
+        &store,
+        "p:g_paint",
+        &GenerateOptions {
+          allow_paid_generation: true,
+          prep_id: prep_g.prep_id.clone(),
+          expected_request_digest: prep_g.request_digest.clone(),
+          max_requests: 1,
+          hourly_limit: 30,
+          max_cost_usd: Some(0.05),
+          hourly_usd_limit: None,
+        },
+        &secrets,
+        false,
+      );
+      assert!(blocked.is_err());
+      assert_eq!(store.list_attempts(None).unwrap().len(), 0);
+      assert_eq!(store.list_open_preps(None).unwrap().len(), 1);
+
+      // 3. Post-call preservation: pre-flight ~$0.136 <= $0.14 passes; actual cost ~$0.1596 > $0.14
+      //    MUST still succeed and archive the generated PNG without discarding it.
+      let att_g = generate_paid_target_with_secrets(
+        &project,
+        &reg,
+        &store,
+        "p:g_paint",
+        &GenerateOptions {
+          allow_paid_generation: true,
+          prep_id: prep_g.prep_id.clone(),
+          expected_request_digest: prep_g.request_digest.clone(),
+          max_requests: 1,
+          hourly_limit: 30,
+          max_cost_usd: Some(0.14),
+          hourly_usd_limit: None,
+        },
+        &secrets,
+        false,
+      )
+      .unwrap();
+      assert_eq!(att_g.outcome, AttemptOutcome::Succeeded);
+      assert!(att_g.output_png_sha256.is_some());
+      let usage_g = att_g.usage.as_ref().expect("google usage");
+      assert_eq!(usage_g.input_text_tokens, Some(50));
+      assert_eq!(usage_g.input_image_tokens, Some(560));
+      assert_eq!(usage_g.thoughts_tokens, Some(2_000));
+      assert_eq!(usage_g.output_image_tokens, Some(1_120));
+      let cost_g = att_g.cost_estimate.as_ref().expect("google cost");
+      // 50/1e6*2 + 560/1e6*2 + 2000/1e6*12 + 1120/1e6*120 = 0.0001 + 0.00112 + 0.024 + 0.1344 = 0.15962
+      assert!((cost_g.estimated_usd - 0.15962).abs() < 1e-5, "got: {}", cost_g.estimated_usd);
+
+      // 4. Rolling hourly_usd_limit blocks the NEXT call pre-flight while keeping att_g persisted.
+      let (prep_o, _) = prepare_paid_target(&project, &reg, &store, "p:o_paint").unwrap();
+      let capped_hourly = generate_paid_target_with_secrets(
+        &project,
+        &reg,
+        &store,
+        "p:o_paint",
+        &GenerateOptions {
+          allow_paid_generation: true,
+          prep_id: prep_o.prep_id.clone(),
+          expected_request_digest: prep_o.request_digest.clone(),
+          max_requests: 1,
+          hourly_limit: 30,
+          max_cost_usd: None,
+          hourly_usd_limit: Some(0.15),
+        },
+        &secrets,
+        false,
+      );
+      assert!(capped_hourly.is_err());
+      assert_eq!(store.list_attempts(None).unwrap().len(), 1);
+
+      // 5. OpenAI succeeds with higher cap and persists modality token cost.
+      let att_o = generate_paid_target_with_secrets(
+        &project,
+        &reg,
+        &store,
+        "p:o_paint",
+        &GenerateOptions {
+          allow_paid_generation: true,
+          prep_id: prep_o.prep_id.clone(),
+          expected_request_digest: prep_o.request_digest.clone(),
+          max_requests: 1,
+          hourly_limit: 30,
+          max_cost_usd: Some(0.10),
+          hourly_usd_limit: Some(1.00),
+        },
+        &secrets,
+        false,
+      )
+      .unwrap();
+      assert_eq!(att_o.outcome, AttemptOutcome::Succeeded);
+      let cost_o = att_o.cost_estimate.as_ref().expect("openai cost");
+      // 40/1e6*5 + 1056/1e6*30 = 0.0002 + 0.03168 = 0.03188
+      assert!((cost_o.estimated_usd - 0.03188).abs() < 1e-5, "got: {}", cost_o.estimated_usd);
+
+      // 6. Lazy backfill: strip usage/cost_estimate from att_g on disk and confirm enrichment restores it.
+      let mut legacy = att_g.clone();
+      legacy.usage = None;
+      legacy.cost_estimate = None;
+      store.save_attempt(&legacy).unwrap();
+      let restored = store.find_attempt(&att_g.attempt_id).unwrap().unwrap();
+      assert_eq!(restored.usage, att_g.usage);
+      assert!((restored.cost_estimate.unwrap().estimated_usd - 0.15962).abs() < 1e-5);
+
+      let summary = summarize_spend(&store.list_attempts_enriched(None).unwrap());
+      assert_eq!(summary.total_calls, 2);
+      assert!((summary.total_usd - (0.15962 + 0.03188)).abs() < 1e-4);
+    })
+    .await
+    .unwrap();
+  });
+}
+
+#[test]
+fn cli_generate_accepts_secret_flag_without_tty_and_reports_preflight_cost_json() {
+  use std::process::{Command, Stdio};
+
+  let tmp = TempDir::new().unwrap();
+  let repo = tmp.path();
+  fs::create_dir_all(repo.join("p")).unwrap();
+  fs::write(repo.join("p/ref.png"), make_solid_png(4, 4, [255, 0, 0, 255])).unwrap();
+  fs::write(
+    repo.join("p/pipeline.yml"),
+    r#"format: 1
+id: p
+nodes:
+  prompt:
+    uses: text.value@1
+    with: { text: "badge" }
+  ref_img:
+    uses: core.load_png@1
+    with: { file: ref.png }
+  paint:
+    uses: google.generate_image@1
+    in: { prompt: prompt.text, images: [ref_img.rgba] }
+    with: { model: gemini-3-pro-image-preview }
+targets:
+  paint: paint.rgba
+"#,
+  )
+  .unwrap();
+  fs::write(
+    repo.join("artflow.yml"),
+    "format: 1\nproject_id: cli-cost-test\nsource_roots: [p]\npipelines:\n  p: p/pipeline.yml\n",
+  )
+  .unwrap();
+  let key_file = repo.join("google.key");
+  fs::write(&key_file, "fake-key-for-preflight-test").unwrap();
+
+  let data_dir = repo.join("data");
+  let bin = env!("CARGO_BIN_EXE_artflow");
+  let manifest = repo.join("artflow.yml");
+
+  let prep_out = Command::new(bin)
+    .env("ARTFLOW_DATA_DIR", &data_dir)
+    .args(["--manifest", manifest.to_str().unwrap(), "prepare", "p:paint", "--json"])
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
+  assert!(
+    prep_out.status.success(),
+    "prepare failed: {}",
+    String::from_utf8_lossy(&prep_out.stderr)
+  );
+  let prep_json: serde_json::Value = serde_json::from_slice(&prep_out.stdout).unwrap();
+  let est_usd = prep_json["estimated_cost_usd"].as_f64().expect("estimated_cost_usd");
+  assert!(est_usd > 0.10 && est_usd < 0.20, "unexpected est: {est_usd}");
+  let prep_id = prep_json["prep"]["prep_id"].as_str().unwrap();
+  let digest = prep_json["prep"]["request_digest"].as_str().unwrap();
+
+  // Run `artflow generate` in a non-TTY shell with `--secret` and tight `--max-cost-usd`:
+  // must reach the pre-flight cost cap (NOT fail with any TTY/interactive-terminal block).
+  let gen_out = Command::new(bin)
+    .env("ARTFLOW_DATA_DIR", &data_dir)
+    .args([
+      "--manifest",
+      manifest.to_str().unwrap(),
+      "generate",
+      "p:paint",
+      "--allow-paid-generation",
+      "--prep",
+      prep_id,
+      "--request",
+      digest,
+      "--secret",
+      &format!("google={}", key_file.display()),
+      "--max-cost-usd",
+      "0.01",
+      "--json",
+    ])
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
+  assert!(!gen_out.status.success());
+  let stderr = String::from_utf8_lossy(&gen_out.stderr);
+  assert!(stderr.contains("Pre-flight estimated cost"), "got stderr: {stderr}");
+  assert!(!stderr.contains("interactive terminal"), "should not require TTY: {stderr}");
 }
