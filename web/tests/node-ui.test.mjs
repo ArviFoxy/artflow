@@ -3,9 +3,14 @@ import assert from 'node:assert/strict';
 import { isNodeEditable, NodeDraftStore } from '../src/drafts.ts';
 import {
   cardHeaderHeight,
+  cardStatus,
   clearNodeUiRegistry,
+  fileKind,
   getNodeUi,
   getValueUi,
+  modelRowHeight,
+  nodeKind,
+  nodeProvider,
   nodeSize,
   pipelineColors,
   registerNodeUi,
@@ -29,6 +34,33 @@ function makeNode(overrides = {}) {
     ...overrides,
   };
 }
+
+test('node kinds follow the execution class and bound or required inputs of any pack', () => {
+  const input = { name: 'tint', optional: true };
+  assert.equal(nodeKind(makeNode()), 'inline');
+  assert.equal(nodeKind(makeNode({ inputs: [input] })), 'inline');
+  assert.equal(nodeKind(makeNode({ inputs: [input], bindings: { tint: [{}] } })), 'transform');
+  assert.equal(nodeKind(makeNode({ inputs: [{ ...input, optional: false }] })), 'transform');
+  for (const [value_type, kind] of Object.entries({ text: 'Text', params: 'YAML', image: 'Image', bytes: 'Asset' })) {
+    const file = makeNode({ execution_class: 'loader', outputs: [{ value_type }] });
+    assert.equal(nodeKind(file), 'loader');
+    assert.equal(fileKind(file), kind);
+  }
+  const ai = makeNode({ execution_class: 'provider', uses: 'studio.generate@1' });
+  assert.equal(nodeKind(ai), 'provider');
+  assert.equal(nodeProvider(ai), 'studio');
+  const size = nodeSize(ai, undefined, true);
+  assert.equal(size.h, cardHeaderHeight(ai) + modelRowHeight + size.thumbH + 8);
+});
+
+test('card status distinguishes uncertain dispatches from known failures', () => {
+  const failed = { status: 'failed' };
+  assert.equal(cardStatus(failed, { outcome: 'unknown' }), 'unknown');
+  assert.equal(cardStatus(failed, { outcome: 'rejected' }), 'failed');
+  assert.equal(cardStatus(undefined, { outcome: 'dispatched' }), 'dispatched');
+  assert.equal(cardStatus(failed), 'failed');
+  assert.equal(cardStatus(), 'idle');
+});
 
 test('NodeDraftStore isolates per-node drafts and preserves dirty nodes on clean reload', async () => {
   const remote = {

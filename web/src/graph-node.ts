@@ -5,12 +5,15 @@ import type { PositionedNode } from './layout';
 import type {
   ColorSwatch,
   ContentPreview,
-  NodeStatus,
   ResolvedNode,
   SocketSpec,
 } from './types';
 import { isNodeEditable, type NodeDraftState, type NodeDraftStore } from './drafts';
-import { getNodeUi, nodeSize, type NodeCardContext } from './node-ui';
+import {
+  fileLabel, getNodeUi, modelLabel, modelRowHeight, nodeKind, nodeProvider, nodeSize,
+  type CardStatus, type NodeCardContext,
+} from './node-ui';
+import { nodeIcon } from './node-icons';
 import './source-editor';
 
 export { nodeSize };
@@ -122,7 +125,7 @@ export class GraphNode extends NodePart {
   @property({ type: Boolean }) draftDirty = false;
   @property({ attribute: false }) swatches: ColorSwatch[] = [];
   @property({ type: Boolean }) historical = false;
-  @property() status: NodeStatus | 'idle' = 'idle';
+  @property() status: CardStatus = 'idle';
   @property({ type: Boolean }) selected = false;
   @property({ type: Boolean }) stale = false;
   @property({ type: Boolean }) changed = false;
@@ -133,9 +136,18 @@ export class GraphNode extends NodePart {
     this.dispatchEvent(new CustomEvent('select-node', { detail: this.node.id }));
   }
 
-  private statusLabel() {
-    return this.historical && this.status === 'idle'
-      ? 'Not executed in this run' : this.status.replace('_', ' ');
+  private statusLabel(draft?: NodeDraftState) {
+    const labels: string[] = [];
+    if (this.status === 'unknown') labels.push('Request outcome unknown. You may have been billed.');
+    else if (this.status === 'dispatched') labels.push('Awaiting confirmation. You may have been billed.');
+    else if (this.status !== 'idle') labels.push(this.status.replace('_', ' '));
+    else if (this.historical) labels.push('Not executed in this run');
+    if (draft?.disk) labels.push('Draft conflict. Source changed on disk.');
+    else if (draft?.error) labels.push(`Invalid draft. ${draft.error}`);
+    else if (draft) labels.push(draft.message || 'Unsaved draft');
+    if (this.stale) labels.push('Stale render. Inputs have changed.');
+    if (this.changed) labels.push('Changed in this run');
+    return labels.join(' · ');
   }
 
   private activate(event: MouseEvent) {
@@ -198,42 +210,45 @@ export class GraphNode extends NodePart {
 
   render() {
     const { node, rect, status, draft } = this;
+    const kind = nodeKind(node);
+    const provider = kind === 'provider' ? nodeProvider(node) : undefined;
     const isDirty = !this.historical && !!draft?.dirty;
+    const description = this.statusLabel(isDirty ? draft : undefined);
     const classes = classMap({
       selected: this.selected,
       stale: this.stale,
       dirty: isDirty,
+      invalid: isDirty && !!(draft?.error || draft?.disk),
       changed: this.changed,
       unexecuted: this.historical && status === 'idle',
       'hidden-node-revealed': !!node.hidden,
       ['status-' + status]: true,
     });
     return html`<div
-      title=${this.stale ? 'Last rendered image. Inputs have changed.' : nothing}
+      title=${description || nothing}
       class="node-card ${classes}"
       data-node=${node.id}
+      data-kind=${kind}
+      data-provider=${provider ?? nothing}
       data-group=${node.group ?? nothing}
       style="left:${rect.x}px; top:${rect.y}px; width:${rect.w}px; height:${rect.h}px;"
       @click=${this.activate}
     >
       <div class="node-head cat-${node.category.toLowerCase()}">
-        <button class="node-activate" aria-label=${node.title} aria-pressed=${this.selected}>
-          <span class="node-title" title=${node.title}>${node.title}</span>
+        <button class="node-activate" aria-label=${node.title} aria-pressed=${this.selected}
+          aria-description=${description || nothing}>
+          ${nodeIcon(node)}
+          <span class="node-title">${node.title}</span>
         </button>
-        ${isDirty ? html`<span class="draft-badge ${draft.error ? 'invalid' : ''}"
-          title=${draft.error || draft.message || 'Unsaved draft'}>
-          ${draft.disk ? 'Conflict' : draft.error ? 'Invalid' : 'Draft'}
-        </span>` : nothing}
-        ${this.stale ? html`<span class="output-badge">Stale</span>` : nothing}
-        ${this.changed ? html`<span class="output-badge">Changed</span>` : nothing}
-        <span class="status-dot ${status}" role="img"
-          aria-label=${this.statusLabel()} title=${this.statusLabel()}></span>
+        ${kind === 'loader' ? html`<span class="kind-label"
+          title=${node.display_file ?? String(node.params.file ?? '')}>${fileLabel(node)}</span>` : nothing}
+        ${provider ? html`<span class="kind-label">AI</span>` : nothing}
       </div>
       <node-sockets .inputs=${node.inputs} .outputs=${node.outputs}></node-sockets>
       ${this.renderBody()}
-      ${node.execution_class === 'provider'
-        ? html`<div class="model-name">${node.params.model}</div>`
-        : nothing}
+      ${provider ? html`<div class="model-row" style="height:${modelRowHeight}px">
+        <code class="model-name">${modelLabel(provider, node.params.model)}</code>
+      </div>` : nothing}
       ${this.imageUrl
         ? html`<node-image
             .url=${this.imageUrl}

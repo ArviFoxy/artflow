@@ -192,6 +192,8 @@ export interface AttemptRecord {
   outcome: 'dispatched' | 'succeeded' | 'rejected' | 'failed' | 'unknown';
   provider: string;
   model: string;
+  returned_model?: string | null;
+  provenance?: GitProvenance;
   request_digest: string;
   input_image_sha256s: string[];
   output_png_sha256: string | null;

@@ -8,7 +8,7 @@ direction-dial[editable] svg [data-axis] {cursor:grab}
 direction-dial[editable] svg [data-axis]:active {cursor:grabbing}
 direction-dial[editable] .direction-plot {margin-bottom:12px}
 direction-dial[editable][compact] .direction-plot {margin-bottom:2px}
-.node-card direction-dial {margin:2px 9px}
+.node-card direction-dial {margin:2px 8px}
 .node-card direction-dial:not([editable]) .direction-plot {pointer-events:none}
 .angle-values,.vector-readout {display:flex;justify-content:space-around;font-variant-numeric:tabular-nums;padding:6px 0}
 .angle-values {font-size:13px}

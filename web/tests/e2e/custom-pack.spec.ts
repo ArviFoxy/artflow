@@ -19,6 +19,7 @@ test('custom NodePack loads its Lit UI bundle from /api/v1/nodes/ui and runs cle
   await page.goto(srv.url);
   const badgeCard = page.locator('[data-node="badge"]');
   await expect(badgeCard).toBeVisible();
+  await expect(badgeCard).toHaveAttribute('data-kind', 'transform');
 
   // Verify custom_node's UI bundle registered and applied its cardSize (w: 220).
   const manifestRes = await page.request.get(`${srv.url}/api/v1/nodes/ui`);

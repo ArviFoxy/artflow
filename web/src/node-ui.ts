@@ -1,8 +1,10 @@
 import type { NodeSize } from './layout';
 import type {
+  AttemptRecord,
   ColorSwatch,
   ContentPreview,
   NodeRunRecord,
+  NodeStatus,
   PreviewBackground,
   ResolvedNode,
   ResolvedPipeline,
@@ -122,6 +124,71 @@ export function clearNodeUiRegistry() {
   valueUis.clear();
 }
 
+/** Optional sockets only make a value computed when they are connected. */
+export function nodeKind(node: ResolvedNode) {
+  if (node.execution_class !== 'local') return node.execution_class;
+  return node.inputs.some(input => !input.optional) || Object.values(node.bindings).some(refs => refs.length)
+    ? 'transform' : 'inline';
+}
+
+export function fileKind(node: ResolvedNode) {
+  const type = node.outputs[0]?.value_type;
+  if (type === 'image') return 'Image';
+  if (type === 'params') return 'YAML';
+  if (type === 'text') return 'Text';
+  return 'Asset';
+}
+
+export function fileLabel(node: ResolvedNode) {
+  const path = node.display_file ?? String(node.params.file ?? '');
+  const extension = path.match(/\.([a-z0-9]{1,5})$/i)?.[1];
+  return extension && !/^ya?ml$/i.test(extension) ? extension.toUpperCase() : fileKind(node);
+}
+
+export function nodeProvider(node: ResolvedNode) {
+  return node.uses.split(/[.@]/, 1)[0];
+}
+
+export function providerBrand(provider: string) {
+  if (provider === 'google') return { logo: '/providers/gemini.svg', name: 'Google Gemini' };
+  if (provider === 'openai') return { logo: '/providers/chatgpt.svg', name: 'OpenAI ChatGPT' };
+}
+
+export function modelLabel(provider: string, model: unknown) {
+  if (!model) return provider;
+  return providerBrand(provider) ? String(model) : `${provider} / ${model}`;
+}
+
+export type CardStatus = NodeStatus | 'idle' | 'unknown' | 'dispatched';
+
+/** A provider can lose the response after dispatch. The run alone reports this as failed. */
+export function cardStatus(record?: NodeRunRecord, attempt?: AttemptRecord): CardStatus {
+  const outcome = attempt?.outcome;
+  if (outcome === 'unknown' || outcome === 'dispatched') return outcome;
+  return record?.status ?? 'idle';
+}
+
+export const modelRowHeight = 32;
+
+const textMetrics = typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d');
+
+/** The frame owns the title, status and model, even for custom card bodies. */
+function frameWidth(node: ResolvedNode) {
+  if (!textMetrics) return 0;
+  const family = '"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif';
+  const kind = nodeKind(node);
+  const label = kind === 'loader' ? fileLabel(node).toUpperCase() : kind === 'provider' ? 'AI' : '';
+  textMetrics.font = '650 11px ' + family;
+  const badge = label ? 16 + Math.ceil(textMetrics.measureText(label).width + label.length * .66) : 0;
+  // Size for the larger overview title. Status and selection never affect the frame.
+  textMetrics.font = '620 18px ' + family;
+  const header = 22 + 28 + badge + Math.ceil(textMetrics.measureText(node.title).width);
+  if (node.execution_class !== 'provider') return header;
+  textMetrics.font = '13px Consolas,monospace';
+  const model = modelLabel(nodeProvider(node), node.params.model);
+  return Math.max(header, 34 + Math.ceil(textMetrics.measureText(model).width));
+}
+
 /** Height of the card header + socket rows shared by ELK and the DOM. */
 export function cardHeaderHeight(node: ResolvedNode): number {
   const rows = Math.max(node.inputs.length, node.outputs.length, 1);
@@ -139,10 +206,10 @@ export function textBodyHeight(text: string, editable: boolean): number {
   }
   const minLines = editable ? 2 : 1;
   const clamped = Math.min(Math.max(lines, minLines), 7);
-  return Math.ceil(clamped * 20.5) + 25;
+  return clamped * 21 + (editable ? 22 : 12);
 }
 
-/** Reserved body height for YAML previews and inline YAML editors inside a 220px card. */
+/** Reserved body height for YAML previews and inline YAML editors. */
 export function yamlBodyHeight(text: string): number {
   const raw = text.trimEnd();
   if (!raw) return 2 * 18 + 26;
@@ -172,7 +239,7 @@ export function nodeSize(
   const isText = content?.kind === 'text' || content?.kind === 'error' || isTextLoader;
   const editableText =
     node.execution_class === 'loader' && node.outputs[0]?.value_type === 'text';
-  const defaultW = isImageLoader ? 172 : isText ? 300 : 220;
+  const defaultW = isText ? 300 : node.execution_class === 'provider' ? 240 : isYamlLoader ? 236 : 220;
   const defaultThumbH = !hasImage ? 0 : isImageLoader ? 106 : 150;
   let defaultH = cardHeaderHeight(node);
   if (hasImage) defaultH += defaultThumbH + 8;
@@ -188,15 +255,13 @@ export function nodeSize(
   } else if (isYamlLoader && !content) {
     defaultH += yamlBodyHeight('');
   }
-  if (node.execution_class === 'provider') defaultH += 36;
+  if (node.execution_class === 'provider') defaultH += modelRowHeight;
 
   const defaultSize: NodeSize = { w: defaultW, h: defaultH, thumbH: defaultThumbH };
   const override = getNodeUi(node)?.cardSize?.({ node, content, hasImage, defaultSize });
-  if (!override) return defaultSize;
-
-  const w = override.w ?? defaultSize.w;
-  const thumbH = override.thumbH ?? defaultSize.thumbH;
-  const h = override.h ?? defaultSize.h + (hasImage ? thumbH - defaultSize.thumbH : 0);
+  const w = Math.max(override?.w ?? defaultSize.w, frameWidth(node));
+  const thumbH = override?.thumbH ?? defaultSize.thumbH;
+  const h = override?.h ?? defaultSize.h + (hasImage ? thumbH - defaultSize.thumbH : 0);
   return { w, h, thumbH };
 }
 

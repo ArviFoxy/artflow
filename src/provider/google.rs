@@ -394,7 +394,7 @@ impl ProviderNode for GoogleImageNode {
   fn descriptor(&self) -> NodeDescriptor {
     NodeDescriptor {
       type_id: GOOGLE_IMAGE_NODE_TYPE.into(),
-      title: "Google Image Generation (Paid)".into(),
+      title: "Google Image Generation".into(),
       category: "Provider".into(),
       execution_class: ExecutionClass::Provider,
       inputs: vec![

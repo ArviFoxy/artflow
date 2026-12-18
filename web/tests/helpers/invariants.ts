@@ -115,9 +115,13 @@ export async function assertUiInvariants(page: Page, opts: InvariantOptions = {}
         let visRight = r.right;
         let visBottom = r.bottom;
 
-        // 1. Descendant bounding-box overflow check including active draft indicators.
+        // 1. Descendant bounding-box overflow check.
         for (const el of card.querySelectorAll<HTMLElement>('*')) {
           if (el.classList.contains('sock-dot')) continue;
+          if (el.matches('.model-row, .model-name, .kind-label, .node-title') &&
+              (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1)) {
+            problems.push(`Card "${id}" clips ${el.className}`);
+          }
           const cr = el.getBoundingClientRect();
           if (cr.width === 0 && cr.height === 0) continue;
           const overTop = (r.top - cr.top) / scale;
@@ -151,6 +155,11 @@ export async function assertUiInvariants(page: Page, opts: InvariantOptions = {}
           const dots = [...col.querySelectorAll<HTMLElement>('.sock-dot')];
           dots.forEach((dot, idx) => {
             const dr = dot.getBoundingClientRect();
+            const edge = isRight ? r.right : r.left;
+            const offsetX = (dr.left + dr.width / 2 - edge) / scale;
+            if (Math.abs(offsetX) > 1) {
+              problems.push(`Card "${id}" socket[${idx}] drifted ${offsetX.toFixed(1)}px from its edge`);
+            }
             const dotCenterY = (dr.top + dr.height / 2 - r.top) / scale;
             const expectedY = baseSocketY + idx * socketStep;
             if (Math.abs(dotCenterY - expectedY) > 1.8) {
