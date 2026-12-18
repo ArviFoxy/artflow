@@ -16,10 +16,13 @@ This repository ships an introductory agent skill at [.agents/skills/artflow/SKI
 # Run unit and integration tests
 cargo test --all-targets
 
-# Build the web viewer once
+# Build and test the web viewer
 npm --prefix web ci
 npm --prefix web test
 npm --prefix web run build
+npx --prefix web playwright install --only-shell chromium
+npm --prefix web run test:ui       # isolated component + full-stack browser tests & visual sheets
+npm --prefix web run harness       # interactive component gallery in a browser
 
 # Check and build the self-contained offline example pipeline
 cargo run --bin artflow -- --manifest examples/emblem/artflow.yml check

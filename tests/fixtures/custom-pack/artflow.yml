@@ -1,0 +1,9 @@
+format: 1
+project_id: custom-pack-e2e
+default_target: custom:badge
+source_roots:
+  - .
+owned_dirs: []
+pipelines:
+  custom: custom/pipeline.yml
+exports: {}

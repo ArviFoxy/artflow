@@ -1,0 +1,9 @@
+format: 1
+project_id: kitchen-sink-e2e
+default_target: showcase:sheet
+source_roots:
+  - .
+owned_dirs: []
+pipelines:
+  showcase: showcase/pipeline.yml
+exports: {}

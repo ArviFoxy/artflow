@@ -1,0 +1,9 @@
+format: 1
+project_id: editing-sync-e2e
+default_target: edit:sheet
+source_roots:
+  - .
+owned_dirs: []
+pipelines:
+  edit: edit/pipeline.yml
+exports: {}
