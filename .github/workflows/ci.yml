@@ -1,32 +1,70 @@
 name: CI
 
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned to reviewed commits; comments note the release tag.
 jobs:
-  test:
+  rust-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run Rust unit, integration, and example tests
+        run: cargo test --all-targets
+      - name: Validate and build offline example pipeline
+        run: |
+          cargo run --bin artflow -- --manifest examples/emblem/artflow.yml check
+          cargo run --bin artflow -- --manifest examples/emblem/artflow.yml build emblem:sheet
+
+  rust-windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run Rust unit, integration, and example tests
+        run: cargo test --all-targets
+      - name: Validate and build offline example pipeline
+        shell: pwsh
+        run: |
+          cargo run --bin artflow -- --manifest examples/emblem/artflow.yml check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo run --bin artflow -- --manifest examples/emblem/artflow.yml build emblem:sheet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
-
-      - name: Rust tests (lib, bin, integration, examples)
-        run: cargo test --all-targets
-
-      - name: Web UI tests and build
-        run: |
-          npm --prefix web ci
-          npm --prefix web test
-          npm --prefix web run build
-
-      - name: Offline example pipeline check and build
-        run: |
-          cargo run --bin artflow -- --manifest examples/emblem/artflow.yml check
-          cargo run --bin artflow -- --manifest examples/emblem/artflow.yml build emblem:sheet
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Run web tests
+        working-directory: web
+        run: npm test
+      - name: Type-check and build web UI
+        working-directory: web
+        run: npm run build

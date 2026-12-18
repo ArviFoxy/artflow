@@ -813,6 +813,7 @@ fn serve_static_asset(state: &ViewerState, rel: &str) -> Response {
   let clean = rel.trim_start_matches('/');
   let target = if clean.is_empty() { "index.html" } else { clean };
   if target.contains('\\')
+    || target.contains(':')
     || std::path::Path::new(target)
       .components()
       .any(|c| !matches!(c, std::path::Component::Normal(_)))
