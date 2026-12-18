@@ -75,6 +75,7 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     expect(attempts[0].outcome).toBe('succeeded');
 
     // 2. Running downstream node reuses paint_ok with 0 extra paid attempts.
+    await page.getByTitle('Fit graph').click();
     await page.locator('[data-node="study"]').click();
     await runBtn.click();
     await expect(page.locator('[data-node="study"] img.node-thumb')).toBeVisible({
@@ -107,6 +108,7 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     await expect(page.locator('.sidebar')).toBeVisible();
 
     // 4. OpenAI text-only generation (JSON, priced model) and image-attached edit (multipart, unpriced model).
+    await page.getByTitle('Fit graph').click();
     await page.locator('[data-node="paint_oai_gen"]').click();
     await expect(page.locator('.generation img')).toHaveAttribute('src', '/providers/chatgpt.svg');
     await expect(page.locator('.generation-model')).toHaveText('gpt-image-2.6-sunburst');
