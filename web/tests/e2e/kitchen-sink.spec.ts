@@ -133,23 +133,31 @@ test.describe('mobile viewport and real touch gestures', () => {
     const cb = (await colorCard.boundingBox())!;
     await touchTap(page, { x: cb.x + cb.width / 2, y: cb.y + cb.height / 2 });
     await expect(page.locator('.sidebar color-studio')).toBeVisible();
+    await expect(page.locator('.run-node')).toBeInViewport({ ratio: 1 });
     await saveSheet(page, 'e2e-mobile-color-studio', false);
+    await page.getByRole('button', { name: 'Expand wheel' }).click();
+    await expect(page.getByRole('button', { name: 'Compact wheel' })).toBeVisible();
+    expect(await page.locator('.panel-body').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
 
     errors.assertNoErrors();
   });
 });
 
-test('draft badges stay within dense cards and list invalid edits without moving neighbors', async ({ page }) => {
+test('draft borders flag invalid edits without moving labels or neighbors', async ({ page }) => {
   const errors = attachErrorCollector(page);
   await page.goto(srv.url);
   const color = page.locator('[data-node="color_a"]');
   const beta = page.locator('[data-node="color_b"]');
   await expect(color.locator('input')).toHaveValue('#ffd91a');
   const before = await color.boundingBox();
+  const label = beta.locator('.kind-label');
+  const labelBefore = await label.boundingBox();
   await color.locator('input').fill('#ef4444');
   await beta.locator('input').fill('#z');
-  await expect(page.locator('.draft-badge')).toHaveCount(2);
-  await expect(beta.locator('.draft-badge')).toHaveText('Invalid');
+  await expect(page.locator('.node-card.dirty')).toHaveCount(2);
+  await expect(beta).toHaveClass(/\binvalid\b/);
+  await expect(beta.locator('.node-activate')).toHaveAccessibleDescription(/Invalid draft/);
+  expect(await label.boundingBox()).toEqual(labelBefore);
   expect(await color.boundingBox()).toEqual(before);
   await assertUiInvariants(page, { checkGroups: true, checkOverlaps: true });
   await page.locator('[data-node="sheet"] .node-activate').click();
@@ -184,7 +192,7 @@ test('historical cards isolate live values and recover from an unavailable snaps
   await light.locator('.node-activate').click();
   await page.getByLabel('Azimuth degrees').fill('24');
   await page.locator('[data-node="color_a"] input').fill('#ef4444');
-  await expect(page.locator('.draft-badge')).toHaveCount(3);
+  await expect(page.locator('.node-card.dirty')).toHaveCount(3);
   await page.getByRole('button', { name: 'History' }).click();
   await page.route('**/api/v1/runs/*', route => route.fulfill({ body: 'invalid' }), { times: 1 });
   await expect(page.locator('.spend-summary')).toHaveCount(0);

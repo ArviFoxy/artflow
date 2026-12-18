@@ -18,6 +18,7 @@ import { liveOutputs, priorVersions, type Version } from './live';
 import { runElkLayout, type ElkLayoutResult, type NodeSize } from './layout';
 import { isNodeEditable, NodeDraftStore } from './drafts';
 import {
+  cardStatus,
   getNodeUi,
   getValueUi,
   loadExternalNodeUiBundles,
@@ -524,14 +525,12 @@ export class ArtflowApp extends LitElement {
         ${layout.edges.map(({ edge, members, fromPort, toPort, pathD, composed, viaHidden }) => {
           if (!pathD) return nothing;
           const sources = [...viaHidden, ...members.map((e) => e.from_node)];
-          const edgeChanged = sources.some(
-            (id) =>
-              this.stale.has(id) ||
-              recordedChange(run?.nodes[id])
-          );
+          const stale = sources.some(id => this.stale.has(id) && this.previews[id]);
+          const edgeChanged = stale || sources.some(id => recordedChange(run?.nodes[id]));
           const failed = sources.some((id) => run?.nodes[id]?.status === 'failed');
           const color = failed ? '#ef4444'
-            : edgeChanged ? (this.snapshot ? '#a4acff' : '#81cbea')
+            : stale ? 'var(--stale)'
+            : edgeChanged ? '#a4acff'
             : socketColor(edge.value_type);
           const isRelated =
             !this.selectedNodeId ||
@@ -568,6 +567,9 @@ export class ArtflowApp extends LitElement {
     const running = new Set(this.snapshot ? [] : [...this.runningNodes.values()]
       .filter(target => target.pipeline_id === this.selectedPipeline).map(target => target.node_id));
     const historical = this.isHistoricalRun();
+    if (!historical && this.pendingRun?.pipeline_id === pipe.id) {
+      running.add(this.pendingRun.node_id);
+    }
     return repeat(
       layout.visibleNodeIds,
       (id) => id,
@@ -590,7 +592,7 @@ export class ArtflowApp extends LitElement {
           .swatches=${swatches}
           .historical=${historical}
           .changed=${historical && recordedChange(record)}
-          .status=${running.has(id) ? 'running' : (record?.status ?? 'idle')}
+          .status=${running.has(id) ? 'running' : cardStatus(record, this.nodeAttempt(node, run))}
           .selected=${this.selectedNodeId === id}
           .stale=${this.stale.has(id) && !!this.previews[id]}
           @select-node=${this.onNodeSelected}
@@ -666,6 +668,11 @@ export class ArtflowApp extends LitElement {
 
   private lastAttempt(node: ResolvedNode) {
     return this.attempts.find(a => a.pipeline_id === this.selectedPipeline && a.node_id === node.id);
+  }
+
+  private nodeAttempt(node: ResolvedNode, run: RunRecord | null) {
+    if (node.execution_class !== 'provider') return undefined;
+    return this.snapshot && run ? recordedAttempt(this.attempts, run, node.id) : this.lastAttempt(node);
   }
 
   private renderRun(pipe: ResolvedPipeline, node: ResolvedNode, attempt?: AttemptRecord) {
@@ -1000,8 +1007,8 @@ export class ArtflowApp extends LitElement {
     const node = this.selectedNodeId ? pipe.nodes[this.selectedNodeId] : null;
     if (!node) return nothing;
     const rec = run?.nodes[node.id];
-    const attempt = node.execution_class !== 'provider' ? undefined
-      : this.snapshot && run ? recordedAttempt(this.attempts, run, node.id) : this.lastAttempt(node);
+    const attempt = this.nodeAttempt(node, run);
+    const status = cardStatus(rec, attempt);
     const previewUrl = this.nodePreviewUrl(node, rec);
     const stale = this.stale.has(node.id) && this.previews[node.id];
     const { cls: bgClass, style: bgStyle } = resolvePreviewBg(this.previewBg, swatches);
@@ -1020,7 +1027,7 @@ export class ArtflowApp extends LitElement {
         ${previewUrl
           ? html`
               <div
-                title=${stale ? 'Last rendered image. Inputs have changed.' : nothing}
+                title=${stale ? 'Inputs changed since this preview was rendered.' : nothing}
                 @pointerdown=${panImage}
                 class="preview-box ${this.previewScale === 'fit' ? '' : 'pan'} ${bgClass} ${stale ? 'stale' : ''}"
                 style=${bgStyle}
@@ -1029,7 +1036,10 @@ export class ArtflowApp extends LitElement {
               </div>
               <div class="preview-meta">
                 <span class="dimensions"></span>
-                ${stale ? html`<span class="output-badge">Stale render</span>` : nothing}
+                ${stale ? html`<span class="output-badge">Inputs changed</span>
+                  ${status !== 'unknown' && status !== 'dispatched' && !this.pendingRun
+                    ? html`<span>${node.execution_class === 'provider' ? 'Generate' : 'Run'} again to refresh</span>`
+                    : nothing}` : nothing}
               </div>
               <div class="preview-controls">
                 ${(['fit', '1x', '2x', '4x', '8x'] as const).map(
@@ -1111,7 +1121,7 @@ ${this.promptFor(node) ?? 'No recorded prompt'}</pre
       <details class="section metadata">
         <summary>Metadata</summary>
         <div class="record-info">
-          ${rec ? html`<span class="status-chip ${rec.status}">${rec.status.replace('_', ' ')}</span>` : nothing}
+          ${status !== 'idle' ? html`<span class="status-chip ${status}">${status.replace('_', ' ')}</span>` : nothing}
           <code>${node.uses}</code>
           ${rec ? html`<span>${rec.elapsed_ms} ms</span>` : nothing}
         </div>

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { isNodeEditable, NodeDraftStore } from '../src/drafts.ts';
 import {
   cardHeaderHeight,
+  cardStatus,
   clearNodeUiRegistry,
   fileKind,
   getNodeUi,
@@ -50,6 +51,15 @@ test('node kinds follow the execution class and bound or required inputs of any 
   assert.equal(nodeProvider(ai), 'studio');
   const size = nodeSize(ai, undefined, true);
   assert.equal(size.h, cardHeaderHeight(ai) + modelRowHeight + size.thumbH + 8);
+});
+
+test('card status distinguishes uncertain dispatches from known failures', () => {
+  const failed = { status: 'failed' };
+  assert.equal(cardStatus(failed, { outcome: 'unknown' }), 'unknown');
+  assert.equal(cardStatus(failed, { outcome: 'rejected' }), 'failed');
+  assert.equal(cardStatus(undefined, { outcome: 'dispatched' }), 'dispatched');
+  assert.equal(cardStatus(failed), 'failed');
+  assert.equal(cardStatus(), 'idle');
 });
 
 test('NodeDraftStore isolates per-node drafts and preserves dirty nodes on clean reload', async () => {

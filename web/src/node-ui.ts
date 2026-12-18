@@ -1,8 +1,10 @@
 import type { NodeSize } from './layout';
 import type {
+  AttemptRecord,
   ColorSwatch,
   ContentPreview,
   NodeRunRecord,
+  NodeStatus,
   PreviewBackground,
   ResolvedNode,
   ResolvedPipeline,
@@ -157,16 +159,30 @@ export function modelLabel(provider: string, model: unknown) {
   return providerBrand(provider) ? String(model) : `${provider} / ${model}`;
 }
 
-export const modelRowHeight = 36;
+export type CardStatus = NodeStatus | 'idle' | 'unknown' | 'dispatched';
+
+/** A provider can lose the response after dispatch. The run alone reports this as failed. */
+export function cardStatus(record?: NodeRunRecord, attempt?: AttemptRecord): CardStatus {
+  const outcome = attempt?.outcome;
+  if (outcome === 'unknown' || outcome === 'dispatched') return outcome;
+  return record?.status ?? 'idle';
+}
+
+export const modelRowHeight = 32;
 
 const textMetrics = typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d');
 
 /** The frame owns the title, status and model, even for custom card bodies. */
 function frameWidth(node: ResolvedNode) {
   if (!textMetrics) return 0;
-  textMetrics.font = '620 16px "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif';
-  // Side insets, kind icon and space for a state badge without relayout.
-  const header = 22 + 28 + 68 + Math.ceil(textMetrics.measureText(node.title).width);
+  const family = '"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif';
+  const kind = nodeKind(node);
+  const label = kind === 'loader' ? fileLabel(node).toUpperCase() : kind === 'provider' ? 'AI' : '';
+  textMetrics.font = '650 11px ' + family;
+  const badge = label ? 16 + Math.ceil(textMetrics.measureText(label).width + label.length * .66) : 0;
+  // Size for the larger overview title. Status and selection never affect the frame.
+  textMetrics.font = '620 18px ' + family;
+  const header = 22 + 28 + badge + Math.ceil(textMetrics.measureText(node.title).width);
   if (node.execution_class !== 'provider') return header;
   textMetrics.font = '13px Consolas,monospace';
   const model = modelLabel(nodeProvider(node), node.params.model);
@@ -190,7 +206,7 @@ export function textBodyHeight(text: string, editable: boolean): number {
   }
   const minLines = editable ? 2 : 1;
   const clamped = Math.min(Math.max(lines, minLines), 7);
-  return clamped * 21 + 22;
+  return clamped * 21 + (editable ? 22 : 12);
 }
 
 /** Reserved body height for YAML previews and inline YAML editors. */

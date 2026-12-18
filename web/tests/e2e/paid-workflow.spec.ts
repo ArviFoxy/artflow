@@ -131,6 +131,13 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     await page.locator('#drafts').getByRole('button', { name: 'Save & commit' }).click();
     await expect(paintOk).toHaveClass(/\bstale\b/);
     await expect(paintOk.locator('img.node-thumb')).toBeVisible();
+    await paintOk.locator('.node-activate').click();
+    await expect(page.locator('.preview-meta')).toContainText('Inputs changed');
+    await expect(page.locator('.preview-meta')).toContainText('Generate again to refresh');
+    await expect(page.locator('.preview-box')).toHaveCSS('outline-color',
+      await paintOk.evaluate(el => getComputedStyle(el).borderColor));
+    await page.getByTitle('Fit graph').click();
+    await saveSheet(page, 'e2e-stale-preview', false);
 
     // 6. Error paths: Google 429 (redacted), OpenAI 500 (redacted), Bad PNG (rejected), Drop (unknown, 1 call).
     for (const errNode of ['paint_429', 'paint_oai_500', 'paint_bad', 'paint_drop']) {
@@ -163,6 +170,8 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     expect(byNode('paint_drop')[0].outcome).toBe('unknown');
 
     await expect(page.getByRole('alert')).toContainText('provider may have billed');
+    await expect(page.locator('[data-node="paint_drop"]')).toHaveClass(/status-unknown/);
+    await expect(page.locator('[data-node="paint_429"]')).toHaveClass(/status-failed/);
     await expect(runBtn).toHaveText('Send another request');
     await page.getByRole('button', { name: 'View in history' }).click();
     await expect(page.locator('.spend-totals strong')).toHaveText(['$0.303', '$0.303', '4']);
@@ -186,6 +195,7 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     await expect(page.locator('.run-item.active .provenance')).toContainText('Live');
     await page.locator('.attempt.active').getByText('View preparation').click();
     await expect(page.locator('.attempt.active')).toContainText('Viewing preparation');
+    await expect(page.locator('[data-node="paint_drop"]')).toHaveClass(/status-prepared/);
     await page.getByText('Back to live').click();
     await expect(page.locator('.node-card')).toHaveCount(10);
     await assertUiInvariants(page, { checkOverlaps: true, checkGroups: true, checkClipping: true });
@@ -218,8 +228,11 @@ test('one dispatch shows elapsed time and its mobile history link selects the ex
     await action.click();
     await expect(action).toBeDisabled();
     await expect(action).toHaveText(/Generating… [1-9]\d*s/);
+    const generator = page.locator('[data-node="paint_oai_gen"]');
+    await expect(generator).toHaveClass(/status-running/);
     release();
     await expect(action).toHaveText('Generate again');
+    await expect(generator).toHaveClass(/status-succeeded/);
     expect(dispatches).toBe(1);
     const archive = await (await page.request.get(`${srv.url}/api/v1/attempts`)).json();
     const id = archive.attempts[0].attempt_id;
@@ -291,6 +304,7 @@ test('History scopes spend and keeps a dispatched attempt visible without a fini
     await page.reload();
     await page.locator('[data-node="paint_oai_gen"]').click();
     await expect(page.locator('.run-node')).toBeDisabled();
+    await expect(page.locator('[data-node="paint_oai_gen"]')).toHaveClass(/status-dispatched/);
     await page.getByRole('button', { name: 'View in history' }).click();
     const active = page.locator('.attempt.active');
     await expect(active).toBeFocused();

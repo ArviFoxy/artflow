@@ -1,7 +1,7 @@
+import type { CardStatus } from '../src/node-ui';
 import type {
   ColorSwatch,
   ContentPreview,
-  NodeStatus,
   ResolvedNode,
 } from '../src/types';
 import type { SourcePayload } from '../src/drafts';
@@ -38,7 +38,7 @@ export interface CardFixture {
   imageUrl?: string;
   source?: SourcePayload;
   dirtyEdit?: { kind: 'text' | 'yaml' | 'color'; value: string };
-  status?: NodeStatus | 'idle';
+  status?: CardStatus;
   selected?: boolean;
   stale?: boolean;
   historical?: boolean;
@@ -470,10 +470,10 @@ export const CARD_FIXTURES: CardFixture[] = [
   {
     id: 'provider-running',
     sheet: 'cards-status',
-    label: 'Running glow',
+    label: 'Running',
     node: makeNode({
       id: 'paint_run',
-      title: 'Generating...',
+      title: 'Paint Badge',
       category: 'Provider',
       execution_class: 'provider',
       uses: 'openai.generate_image@1',
@@ -483,6 +483,23 @@ export const CARD_FIXTURES: CardFixture[] = [
     }),
     imageUrl: SAMPLE_BADGE_A,
     status: 'running',
+  },
+  {
+    id: 'provider-unknown',
+    sheet: 'cards-status',
+    label: 'Unknown outcome, selected',
+    node: makeNode({
+      id: 'paint_drop',
+      title: 'Paint Badge',
+      category: 'Provider',
+      execution_class: 'provider',
+      uses: 'google.generate_image@1',
+      inputs: [{ name: 'prompt', value_type: 'text', optional: false }],
+      outputs: [{ name: 'rgba', value_type: 'image', optional: false }],
+      params: { model: 'gemini-3-pro-image-preview' },
+    }),
+    selected: true,
+    status: 'unknown',
   },
   {
     id: 'provider-failed',
@@ -501,7 +518,7 @@ export const CARD_FIXTURES: CardFixture[] = [
   {
     id: 'provider-blocked',
     sheet: 'cards-status',
-    label: 'Blocked status dot',
+    label: 'Blocked by an input',
     node: makeNode({
       id: 'paint_blocked',
       title: 'Custom Generator',
