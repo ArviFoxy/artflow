@@ -32,7 +32,7 @@ option {background:var(--panel)}
 .workspace.has-panel {grid-template-columns:minmax(0,1fr) min(412px,48vw)}
 .workspace.with-studio {grid-template-columns:minmax(0,1fr) min(752px,62vw)}
 .workspace:not(.has-panel) .sidebar {display:none}
-.canvas-wrap {position:relative;overflow:hidden;cursor:grab;user-select:none;touch-action:pinch-zoom;
+.canvas-wrap {position:relative;overflow:hidden;cursor:grab;user-select:none;touch-action:none;
   background:radial-gradient(#ffffff0f .9px,transparent 1px) 0 0 /22px 22px,var(--page)}
 .canvas-wrap.dragging {cursor:grabbing}
 .canvas-wrap.dragging .canvas-stage {pointer-events:none}
@@ -71,7 +71,7 @@ graph-node,node-sockets,node-value,node-image {display:contents}
 .model-name {flex:0 0 auto;margin:4px 10px;font-size:13px}
 .node-content,.code-block,.mono {font:13px/19px Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;cursor:text;margin:12px 0;color:#c1cddd}
 .node-content.text {font:14px/1.58 "Segoe UI",sans-serif;color:#d4dce8}
-.node-card .node-content {flex:1;min-height:0;max-height:none;overflow:auto;overscroll-behavior:contain;margin:2px 10px 8px;font-size:13.5px}
+.node-card .node-content {flex:1;min-height:0;max-height:none;overflow:auto;overscroll-behavior:contain;touch-action:pan-y;margin:2px 10px 8px;font-size:13.5px}
 .node-card .node-content.yaml {color:#aadfcd}
 .node-scalar {flex:0 0 auto;margin:4px 10px 8px;font:600 15px Consolas,monospace;color:#f4b3d4;font-variant-numeric:tabular-nums}
 .node-asset {flex:0 0 auto;margin:4px 10px 8px;display:flex;justify-content:space-between;gap:8px;font:12px Consolas,monospace;color:#8ad8cf}
@@ -82,7 +82,7 @@ graph-node,node-sockets,node-value,node-image {display:contents}
 .swatch-bar.editable .card-hex-input:focus {outline:none;border-color:var(--accent)}
 .node-card source-editor,.node-card .card-editor {display:flex;flex-direction:column;flex:1;min-height:0;margin:0}
 .card-inline-text,.card-inline-yaml {display:block;flex:1;min-height:0;width:calc(100% - 16px);margin:2px 8px 6px;border-radius:7px;
-  border:1px solid #ffffff12;background:#141820;color:#d4dce8;padding:6px 8px;resize:none;overscroll-behavior:contain}
+  border:1px solid #ffffff12;background:#141820;color:#d4dce8;padding:6px 8px;resize:none;overscroll-behavior:contain;touch-action:pan-y}
 .card-inline-text {font:13.5px/1.5 "Segoe UI",sans-serif}
 .card-inline-yaml {font:12.5px/18px Consolas,monospace;color:#aadfcd}
 .card-inline-text::placeholder,.card-inline-yaml::placeholder {color:var(--muted);font-style:italic;opacity:.7}
@@ -150,6 +150,7 @@ p {color:var(--muted);font-size:13px}
 .run-item-row strong {font-size:14px;font-weight:550}
 @media(max-width:700px){
   .workspace.has-panel {grid-template-columns:0 1fr}
+  .workspace.has-panel .canvas-wrap {visibility:hidden}
   .brand {padding-right:0;font-size:0;gap:0}
   .brand::after,.historical {display:none}
   .topbar {padding:0 7px;gap:2px}

@@ -3,6 +3,14 @@ interface Drag {
   x: number;
   y: number;
   moved: boolean;
+  touch: boolean;
+  onCard: boolean;
+  captured: boolean;
+}
+
+interface TouchPoint {
+  x: number;
+  y: number;
 }
 
 /** Navigation owns only the stage transform and the zoom readout. Lit owns the graph. */
@@ -18,11 +26,15 @@ export class GraphViewport {
   private scale = 1;
   private frame: number | null = null;
   private drag?: Drag;
+  private touches = new Map<number, TouchPoint>();
+  private pinched = false;
+  private suppressClickUntil = 0;
 
   connect(wrap: HTMLElement) {
     this.wrap = wrap;
     this.stage = wrap.querySelector('.canvas-stage')!;
     this.level = wrap.querySelector('.zoom-level')!;
+    this.wrap.addEventListener?.('click', this.blockDraggedClick, true);
     this.resize = new ResizeObserver(() => {
       if (this.followFit) this.fit();
     });
@@ -31,11 +43,22 @@ export class GraphViewport {
   }
 
   disconnect() {
+    this.wrap?.removeEventListener?.('click', this.blockDraggedClick, true);
     this.resize?.disconnect();
+    this.touches.clear();
+    this.pinched = false;
     this.endDrag();
     if (this.frame !== null) cancelAnimationFrame(this.frame);
     this.frame = null;
   }
+
+  private blockDraggedClick = (event: MouseEvent) => {
+    if (Date.now() <= this.suppressClickUntil) {
+      this.suppressClickUntil = 0;
+      event.stopPropagation();
+      event.preventDefault();
+    }
+  };
 
   // Input may arrive several times per frame. Accumulate every delta, but
   // commit only the final transform and never schedule a graph render.
@@ -97,21 +120,116 @@ export class GraphViewport {
     this.zoomAt(this.scale * Math.exp(-delta * 0.0015), event.clientX - left, event.clientY - top);
   };
 
+  private capture(pointerId: number) {
+    try {
+      this.wrap.setPointerCapture(pointerId);
+    } catch {
+      // Synthetic pointer events in unit tests or already-released touches may reject capture.
+    }
+  }
+
   pointerDown = (event: PointerEvent) => {
+    const isTouch = event.pointerType === 'touch';
+    const target = event.target as Element | null;
+    if (isTouch) {
+      if (target?.closest?.('.canvas-hud, direction-dial, input, select, button, .card-dirty-bar')) {
+        return;
+      }
+      const scrollable = target?.closest?.('textarea, .node-content') as HTMLElement | null;
+      if (
+        this.touches.size === 0 &&
+        scrollable &&
+        scrollable.scrollHeight > scrollable.clientHeight + 2
+      ) {
+        return;
+      }
+      this.touches.set(event.pointerId, {x: event.clientX, y: event.clientY});
+      if (this.touches.size >= 2) {
+        this.pinched = true;
+        this.drag = undefined;
+        this.wrap.classList.remove('dragging');
+        for (const id of this.touches.keys()) this.capture(id);
+        return;
+      }
+      const onCard = !!target?.closest?.('.node-card');
+      if (!onCard) {
+        this.capture(event.pointerId);
+        this.wrap.classList.add('dragging');
+      }
+      this.drag = {
+        id: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        moved: false,
+        touch: true,
+        onCard,
+        captured: !onCard,
+      };
+      return;
+    }
+
     if (this.drag || event.button !== 0 || !event.isPrimary) return;
-    if ((event.target as Element).closest('.node-card, .canvas-hud')) return;
-    this.wrap.setPointerCapture(event.pointerId);
-    this.drag = {id: event.pointerId, x: event.clientX, y: event.clientY, moved: false};
+    if (target?.closest?.('.node-card, .canvas-hud')) return;
+    this.capture(event.pointerId);
+    this.drag = {
+      id: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      moved: false,
+      touch: false,
+      onCard: false,
+      captured: true,
+    };
     this.wrap.classList.add('dragging');
   };
 
   pointerMove = (event: PointerEvent) => {
+    if (this.touches.has(event.pointerId)) {
+      if (this.touches.size >= 2) {
+        const ids = [...this.touches.keys()].slice(0, 2);
+        const a0 = this.touches.get(ids[0])!;
+        const b0 = this.touches.get(ids[1])!;
+        const mx0 = (a0.x + b0.x) / 2;
+        const my0 = (a0.y + b0.y) / 2;
+        const d0 = Math.hypot(b0.x - a0.x, b0.y - a0.y);
+
+        this.touches.set(event.pointerId, {x: event.clientX, y: event.clientY});
+
+        const a1 = this.touches.get(ids[0])!;
+        const b1 = this.touches.get(ids[1])!;
+        const mx1 = (a1.x + b1.x) / 2;
+        const my1 = (a1.y + b1.y) / 2;
+        const d1 = Math.hypot(b1.x - a1.x, b1.y - a1.y);
+
+        this.followFit = false;
+        this.x += mx1 - mx0;
+        this.y += my1 - my0;
+        if (d0 > 1 && d1 > 1) {
+          const {left, top} = this.wrap.getBoundingClientRect();
+          this.zoomAt(this.scale * (d1 / d0), mx1 - left, my1 - top);
+        } else {
+          this.schedule();
+        }
+        return;
+      }
+      this.touches.set(event.pointerId, {x: event.clientX, y: event.clientY});
+    }
+
     const drag = this.drag;
     if (!drag || drag.id !== event.pointerId) return;
     const dx = event.clientX - drag.x;
     const dy = event.clientY - drag.y;
-    if (!drag.moved && dx * dx + dy * dy < 25) return;
-    drag.moved = true;
+    if (dx === 0 && dy === 0) return;
+    const threshold = drag.touch && drag.onCard ? 64 : 25;
+    if (!drag.moved && dx * dx + dy * dy < threshold) return;
+    if (!drag.moved) {
+      drag.moved = true;
+      if (!drag.captured) {
+        this.capture(event.pointerId);
+        drag.captured = true;
+        this.wrap.classList.add('dragging');
+      }
+    }
     drag.x = event.clientX;
     drag.y = event.clientY;
     this.followFit = false;
@@ -122,14 +240,30 @@ export class GraphViewport {
 
   /** A background click deselects. A drag, even back to its origin, never does. */
   pointerUp(event: PointerEvent) {
+    if (this.touches.has(event.pointerId)) {
+      this.touches.delete(event.pointerId);
+      if (this.pinched) {
+        this.suppressClickUntil = Date.now() + 400;
+        if (this.touches.size === 0) this.pinched = false;
+        return false;
+      }
+    }
     if (this.drag?.id !== event.pointerId) return false;
     this.pointerMove(event);
-    const clicked = !this.drag.moved;
+    const moved = this.drag.moved;
+    const onCard = this.drag.onCard;
+    if (moved && onCard) {
+      this.suppressClickUntil = Date.now() + 400;
+    }
     this.endDrag();
-    return clicked;
+    return !moved && !onCard;
   }
 
   endDrag = (event?: PointerEvent) => {
+    if (event && this.touches.has(event.pointerId)) {
+      this.touches.delete(event.pointerId);
+      if (this.touches.size === 0) this.pinched = false;
+    }
     if (!this.drag || (event && this.drag.id !== event.pointerId)) return;
     this.drag = undefined;
     this.wrap.classList.remove('dragging');

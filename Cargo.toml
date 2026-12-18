@@ -29,3 +29,6 @@ tree-sitter = "0.25"
 tree-sitter-yaml = "0.7"
 ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+wiremock = "0.6"

@@ -15,6 +15,8 @@ use uuid::Uuid;
 pub const GOOGLE_IMAGE_NODE_TYPE: &str = "google.generate_image@1";
 pub const OPENAI_IMAGE_NODE_TYPE: &str = "openai.generate_image@1";
 pub const DEFAULT_HOURLY_CALL_LIMIT: usize = 30;
+/// Upper bound on HTTP response bytes read from external image providers (base64 PNGs can exceed ureq's 10 MB default).
+pub(crate) const MAX_PROVIDER_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// In-memory named secrets owned exclusively by the engine / interactive viewer.
 #[derive(Debug, Clone, Default)]
@@ -178,8 +180,8 @@ impl NodePack for StandardProviderPack {
   }
 
   fn register(&self, registry: &mut NodeRegistry) {
-    registry.register_provider(google::GoogleImageNode);
-    registry.register_provider(openai::OpenAiImageNode);
+    registry.register_provider(google::GoogleImageNode::new());
+    registry.register_provider(openai::OpenAiImageNode::new());
   }
 }
 

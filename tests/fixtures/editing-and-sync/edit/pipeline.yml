@@ -1,0 +1,51 @@
+format: 1
+id: edit
+nodes:
+  src:
+    title: "Source Badge"
+    uses: core.load_png@1
+    with: { file: badge.png }
+  color_a:
+    title: "Color A"
+    uses: core.load_yaml@1
+    with: { file: palette.yml, key: a }
+  color_b:
+    title: "Color B"
+    uses: core.load_yaml@1
+    with: { file: palette.yml, key: b }
+  note:
+    title: "Edit Note"
+    uses: core.load_text@1
+    with: { file: note.txt }
+  formatted:
+    title: "Formatted Note"
+    uses: text.format@1
+    in:
+      template: note.text
+      color: color_a.params
+  tint_a:
+    title: "Tint A"
+    uses: image.color_adjust@1
+    in: { image: src.rgba, tint: color_a.params }
+    with: { tint_strength: 0.4 }
+  tint_b:
+    title: "Tint B"
+    uses: image.color_adjust@1
+    in: { image: src.rgba, tint: color_b.params }
+    with: { tint_strength: 0.4 }
+  strict_val:
+    title: "Strict Coverage Check"
+    uses: image.validate@1
+    in: { image: src.rgba }
+    with: { min_alpha_coverage: 0.99 }
+  sheet:
+    title: "Comparison"
+    uses: image.grid@1
+    in:
+      images: [tint_a.rgba, tint_b.rgba]
+    with:
+      widths: [48]
+targets:
+  sheet: sheet.rgba
+  formatted: formatted.text
+  strict_val: strict_val.rgba

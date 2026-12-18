@@ -1,0 +1,8 @@
+Render a clean stylized emblem tinted toward {{color}}.
+Keep crisp outer contours and readable shading at small sizes.
+Avoid cluttered background detail, noisy textures, or text.
+Ensure highlights stay focused along the top-left edge.
+Preserve full alpha around the silhouette margin.
+Keep the overall form tactile and balanced at 16px and 64px.
+
+{{extra}}

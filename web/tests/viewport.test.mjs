@@ -77,3 +77,43 @@ test('Wheel deltas accumulate around the cursor, including at the zoom limit', t
   view.disconnect();
   assert.equal(frames.size, 0);
 });
+
+const touch = (id, x, y, onCard = false) => ({
+  clientX: x,
+  clientY: y,
+  pointerId: id,
+  pointerType: 'touch',
+  isPrimary: id === 1,
+  button: 0,
+  target: {
+    closest: (sel) => (onCard && sel.includes('.node-card') ? {} : null),
+  },
+});
+
+test('Touch drag starting on a card pans the graph without triggering deselection', t => {
+  const {view, flush, stage, frames} = setup(t);
+  view.pointerDown(touch(1, 100, 100, true));
+  view.pointerMove(touch(1, 160, 140, true));
+  flush();
+  assert.equal(stage.style.transform, 'translate(84px, 64px) scale(0.5)');
+  assert.equal(view.pointerUp(touch(1, 160, 140, true)), false);
+  // Short tap on a card does not pan and does not signal background deselection.
+  view.pointerDown(touch(2, 100, 100, true));
+  assert.equal(view.pointerUp(touch(2, 102, 101, true)), false);
+  assert.equal(frames.size, 0);
+});
+
+test('Two-finger touch pinch zooms the graph around the midpoint', t => {
+  const {view, flush, stage, level} = setup(t);
+  view.pointerDown(touch(1, 100, 155, true));
+  view.pointerDown(touch(2, 200, 155, true));
+  // Double the finger separation from 100px to 200px keeping midpoint at (150, 155).
+  view.pointerMove(touch(1, 50, 155, true));
+  view.pointerMove(touch(2, 250, 155, true));
+  flush();
+  assert.equal(level.textContent, '100%');
+  const [, , scale] = stage.style.transform.match(/[-\d.]+/g).map(Number);
+  assert.ok(Math.abs(scale - 1.0) < 1e-6);
+  assert.equal(view.pointerUp(touch(1, 50, 155, true)), false);
+  assert.equal(view.pointerUp(touch(2, 250, 155, true)), false);
+});

@@ -1,0 +1,16 @@
+format: 1
+id: custom
+nodes:
+  tint:
+    title: "Badge Color"
+    uses: core.load_yaml@1
+    with: { file: palette.yml, key: tint }
+  badge:
+    title: "Custom Tint Badge"
+    uses: demo.tint_badge@1
+    in:
+      color: tint.params
+    with:
+      size: 64
+targets:
+  badge: badge.rgba

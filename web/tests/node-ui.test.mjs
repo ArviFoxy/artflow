@@ -12,6 +12,7 @@ import {
   registerValueUi,
   resolvePreviewBg,
   textBodyHeight,
+  yamlBodyHeight,
 } from '../src/node-ui.ts';
 
 function makeNode(overrides = {}) {
@@ -260,11 +261,13 @@ test('nodeSize reserves full inline-editor height for empty text loaders and mul
 
   // Short vs long editable text scales smoothly up to the capped scrollable height.
   const shortSize = nodeSize(emptyLoader, { kind: 'text', text: 'Make it energized.' }, false);
+  const twoLinesWithTrailing = nodeSize(emptyLoader, { kind: 'text', text: 'Line one\nLine two\n' }, false);
   const longText = Array.from({ length: 15 }, (_, i) => `Line ${i} of a long prompt`).join('\n');
   const longSize = nodeSize(emptyLoader, { kind: 'text', text: longText }, false);
-  assert.equal(shortSize.h, emptySize.h);
-  assert.ok(longSize.h > shortSize.h);
-  assert.equal(longSize.h, cardHeaderHeight(emptyLoader) + 168);
+  assert.equal(shortSize.h, cardHeaderHeight(emptyLoader) + textBodyHeight('Make it energized.', true));
+  assert.ok(twoLinesWithTrailing.h > shortSize.h, 'trailing newline on 2-line editable text needs 3rd visual line');
+  assert.ok(longSize.h > twoLinesWithTrailing.h);
+  assert.equal(longSize.h, cardHeaderHeight(emptyLoader) + 169);
 
   // Read-only empty computed text stays compact.
   const emptyComputed = makeNode({
@@ -277,7 +280,7 @@ test('nodeSize reserves full inline-editor height for empty text loaders and mul
     cardHeaderHeight(emptyComputed) + 36
   );
 
-  // YAML loader ignores trailing newlines and reserves height for every line up to 10.
+  // YAML loader ignores trailing newlines and accounts for long wrapping lines up to 10 lines.
   const yamlLoader = makeNode({
     uses: 'core.load_yaml@1',
     execution_class: 'loader',
@@ -285,8 +288,14 @@ test('nodeSize reserves full inline-editor height for empty text loaders and mul
   });
   const twoLine = nodeSize(yamlLoader, { kind: 'yaml', text: 'a: 1\nb: 2\n' }, false);
   const threeLine = nodeSize(yamlLoader, { kind: 'yaml', text: 'a: 1\nb: 2\nc: 3\n' }, false);
+  const wrappingLine = nodeSize(
+    yamlLoader,
+    { kind: 'yaml', text: 'description: a very long yaml scalar that wraps onto multiple lines\n' },
+    false
+  );
   assert.equal(threeLine.h - twoLine.h, 18);
-  assert.equal(twoLine.h, cardHeaderHeight(yamlLoader) + 2 * 18 + 26);
+  assert.equal(twoLine.h, cardHeaderHeight(yamlLoader) + yamlBodyHeight('a: 1\nb: 2\n'));
+  assert.ok(wrappingLine.h >= threeLine.h, 'wrapping YAML line must reserve wrapped line height');
 });
 
 test('NodeDraftStore trims trailing YAML newlines to avoid phantom lines in inline editors', async () => {

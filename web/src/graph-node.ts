@@ -230,6 +230,7 @@ export class GraphNode extends NodePart {
       role="button"
       aria-label=${node.title}
       data-node=${node.id}
+      data-group=${node.group ?? nothing}
       style="left:${rect.x}px; top:${rect.y}px; width:${rect.w}px; height:${rect.h}px;"
       @click=${this.select}
       @keydown=${this.keyDown}

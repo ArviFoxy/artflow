@@ -132,13 +132,26 @@ export function cardHeaderHeight(node: ResolvedNode): number {
 export function textBodyHeight(text: string, editable: boolean): number {
   const trimmed = text.trim();
   if (!trimmed) return editable ? 68 : 36;
+  const source = editable ? text.replace(/\r\n/g, '\n') : trimmed;
   let lines = 0;
-  for (const line of trimmed.split('\n')) {
-    lines += Math.max(1, Math.ceil(line.length / 34));
+  for (const line of source.split('\n')) {
+    lines += Math.max(1, Math.ceil(line.length / 32));
   }
   const minLines = editable ? 2 : 1;
   const clamped = Math.min(Math.max(lines, minLines), 7);
-  return clamped * 20 + 28;
+  return Math.ceil(clamped * 20.5) + 25;
+}
+
+/** Reserved body height for YAML previews and inline YAML editors inside a 220px card. */
+export function yamlBodyHeight(text: string): number {
+  const raw = text.trimEnd();
+  if (!raw) return 2 * 18 + 26;
+  let lines = 0;
+  for (const line of raw.split('\n')) {
+    lines += Math.max(1, Math.ceil(line.length / 22));
+  }
+  const clamped = Math.max(1, Math.min(lines, 10));
+  return clamped * 18 + 26;
 }
 
 /** Reserve the same space for each card part in ELK and in the DOM. */
@@ -171,10 +184,9 @@ export function nodeSize(
     defaultH += textBodyHeight(raw, editableText);
   }
   if (content?.kind === 'yaml') {
-    const lines = Math.max(1, Math.min(content.text.trimEnd().split('\n').length, 10));
-    defaultH += lines * 18 + 26;
+    defaultH += yamlBodyHeight(content.text);
   } else if (isYamlLoader && !content) {
-    defaultH += 2 * 18 + 26;
+    defaultH += yamlBodyHeight('');
   }
   if (node.execution_class === 'provider') defaultH += 36;
 

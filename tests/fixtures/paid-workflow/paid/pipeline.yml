@@ -1,0 +1,92 @@
+format: 1
+id: paid
+groups:
+  google:
+    title: "Google Provider"
+    color: "#38bdf8"
+    order: 0
+  openai:
+    title: "OpenAI Provider"
+    color: "#34d399"
+    order: 1
+nodes:
+  prompt_ok:
+    title: "Prompt"
+    uses: core.load_text@1
+    with: { file: prompt.txt }
+  ref_img:
+    title: "Reference"
+    uses: core.load_png@1
+    with: { file: badge.png }
+  paint_ok:
+    title: "Google Paint"
+    group: google
+    uses: google.generate_image@1
+    in:
+      prompt: prompt_ok.text
+      images: [ref_img.rgba]
+    with:
+      model: mock-ok
+      seed: 42
+  study:
+    title: "Downstream Study"
+    group: google
+    preview_only: true
+    uses: image.resize@1
+    in: { image: paint_ok.rgba }
+    with: { width: 32, height: 32 }
+  paint_429:
+    title: "Google 429"
+    group: google
+    uses: google.generate_image@1
+    in:
+      prompt: prompt_ok.text
+      images: [ref_img.rgba]
+    with: { model: mock-429 }
+  paint_bad:
+    title: "Google Bad PNG"
+    group: google
+    uses: google.generate_image@1
+    in:
+      prompt: prompt_ok.text
+      images: [ref_img.rgba]
+    with: { model: mock-bad-png }
+  paint_drop:
+    title: "Google Drop"
+    group: google
+    uses: google.generate_image@1
+    in:
+      prompt: prompt_ok.text
+      images: [ref_img.rgba]
+    with: { model: mock-drop }
+  paint_oai_gen:
+    title: "OpenAI Generate"
+    group: openai
+    uses: openai.generate_image@1
+    in:
+      prompt: prompt_ok.text
+    with: { model: mock-ok }
+  paint_oai_edit:
+    title: "OpenAI Edit"
+    group: openai
+    uses: openai.generate_image@1
+    in:
+      prompt: prompt_ok.text
+      images: [ref_img.rgba]
+    with: { model: mock-ok }
+  paint_oai_500:
+    title: "OpenAI 500"
+    group: openai
+    uses: openai.generate_image@1
+    in:
+      prompt: prompt_ok.text
+    with: { model: mock-500 }
+targets:
+  study: study.rgba
+  paint_ok: paint_ok.rgba
+  paint_429: paint_429.rgba
+  paint_bad: paint_bad.rgba
+  paint_drop: paint_drop.rgba
+  paint_oai_gen: paint_oai_gen.rgba
+  paint_oai_edit: paint_oai_edit.rgba
+  paint_oai_500: paint_oai_500.rgba

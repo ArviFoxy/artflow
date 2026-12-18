@@ -32,6 +32,29 @@ jobs:
         run: |
           cargo run --bin artflow -- --manifest examples/emblem/artflow.yml check
           cargo run --bin artflow -- --manifest examples/emblem/artflow.yml build emblem:sheet
+      - name: Build E2E binaries
+        run: cargo build --bin artflow --example custom_node --example ui_test_server
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install and build web UI for E2E
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          npx playwright install --with-deps --only-shell chromium
+      - name: Run full-stack Playwright E2E tests
+        working-directory: web
+        run: npm run test:e2e
+      - name: Upload E2E visual sheets and traces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-e2e-results
+          path: web/test-results
+          if-no-files-found: ignore
 
   rust-windows:
     runs-on: windows-latest
@@ -51,7 +74,7 @@ jobs:
 
   web:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -62,9 +85,22 @@ jobs:
       - name: Install web dependencies
         working-directory: web
         run: npm ci
-      - name: Run web tests
+      - name: Run web unit tests
         working-directory: web
         run: npm test
       - name: Type-check and build web UI
         working-directory: web
         run: npm run build
+      - name: Install Playwright Chromium headless shell
+        working-directory: web
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: Run isolated Playwright component and visual invariant tests
+        working-directory: web
+        run: npm run test:components
+      - name: Upload component visual sheets and traces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-component-results
+          path: web/test-results
+          if-no-files-found: ignore

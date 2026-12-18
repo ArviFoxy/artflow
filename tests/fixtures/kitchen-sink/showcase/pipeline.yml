@@ -1,0 +1,151 @@
+format: 1
+id: showcase
+groups:
+  alpha:
+    title: "Alpha"
+    color: "#f59e0b"
+    order: 0
+  beta:
+    title: "Beta"
+    color: "#14b8a6"
+    order: 1
+  refs:
+    title: "References"
+    color: "#8ea7d5"
+    order: 2
+nodes:
+  backdrop:
+    title: "Backdrop"
+    uses: core.load_yaml@1
+    with: { file: palette.yml, key: backdrop }
+  geom:
+    title: "Geometry params"
+    uses: core.load_yaml@1
+    with: { file: params.yml, key: geometry }
+  notes:
+    title: "Wrapping YAML"
+    uses: core.load_yaml@1
+    with: { file: params.yml, key: notes }
+  light:
+    title: "Light Angle"
+    uses: math.direction3@1
+    with: { azimuth: 132.0, elevation: 42.0 }
+  scale_factor:
+    title: "Glow Radius"
+    uses: math.scalar@1
+    with: { value: 6.5, min: 0.0, max: 12.0, step: 0.5, unit: px }
+  mesh:
+    title: "Sample Asset"
+    uses: core.load_bytes@1
+    with: { file: sample.glb, media_type: model/gltf-binary }
+  base_prompt:
+    title: "Base Prompt"
+    uses: core.load_text@1
+    with: { file: base-prompt.txt }
+
+  ref_one:
+    title: "Ref One"
+    group: refs
+    uses: core.load_png@1
+    with: { file: badge.png }
+  ref_two:
+    title: "Ref Two"
+    group: refs
+    uses: core.load_png@1
+    with: { file: badge.png }
+
+  color_a:
+    title: "Alpha color"
+    group: alpha
+    uses: core.load_yaml@1
+    with: { file: palette.yml, key: alpha }
+  extra_a:
+    title: "Alpha extra prompt"
+    group: alpha
+    uses: core.load_text@1
+    with: { file: extra-a.txt }
+  prompt_a:
+    title: "Format Alpha"
+    group: alpha
+    uses: text.format@1
+    with: { optional: [extra] }
+    in:
+      template: base_prompt.text
+      color: color_a.params
+      extra: extra_a.text
+  trim_a:
+    title: "Trim Alpha"
+    group: alpha
+    uses: image.trim_pad@1
+    in: { image: ref_one.rgba }
+    with: { margin: 4, width: 64, height: 64 }
+  bleed_a:
+    title: "Bleed Alpha"
+    group: alpha
+    hidden: true
+    uses: image.alpha_bleed@1
+    in: { image: trim_a.rgba }
+    with: { iterations: 3 }
+  tint_a:
+    title: "Tint Alpha"
+    group: alpha
+    uses: image.color_adjust@1
+    in: { image: bleed_a.rgba, tint: color_a.params }
+    with: { tint_strength: 0.35 }
+
+  color_b:
+    title: "Beta color"
+    group: beta
+    uses: core.load_yaml@1
+    with: { file: palette.yml, key: beta }
+  extra_b:
+    title: "Beta extra prompt"
+    group: beta
+    uses: core.load_text@1
+    with: { file: extra-b.txt }
+  prompt_b:
+    title: "Format Beta"
+    group: beta
+    uses: text.format@1
+    with: { optional: [extra] }
+    in:
+      template: base_prompt.text
+      color: color_b.params
+      extra: extra_b.text
+  trim_b:
+    title: "Trim Beta"
+    group: beta
+    uses: image.trim_pad@1
+    in: { image: ref_two.rgba }
+    with: { margin: 4, width: 64, height: 64 }
+  bleed_b:
+    title: "Bleed Beta"
+    group: beta
+    hidden: true
+    uses: image.alpha_bleed@1
+    in: { image: trim_b.rgba }
+    with: { iterations: 3 }
+  tint_b:
+    title: "Tint Beta"
+    group: beta
+    uses: image.color_adjust@1
+    in: { image: bleed_b.rgba, tint: color_b.params }
+    with: { tint_strength: 0.35 }
+
+  sheet:
+    title: "Scale Study (64 / 32 / 16 px)"
+    uses: image.grid@1
+    in:
+      background: backdrop.params
+      images:
+        - tint_a.rgba
+        - tint_b.rgba
+    with:
+      corner_label: "VARIANT"
+      row_labels: ["ALPHA", "BETA"]
+      widths: [64, 32, 16]
+      filter: lanczos3
+targets:
+  sheet: sheet.rgba
+  prompt_a: prompt_a.text
+  prompt_b: prompt_b.text

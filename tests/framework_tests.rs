@@ -1338,3 +1338,260 @@ exports:
   .unwrap();
   assert!(load_project(&bad_manifest, &reg).is_err());
 }
+
+#[test]
+fn wiremock_exercises_google_and_openai_http_transport_large_bodies_and_errors() {
+  use artflow::provider::google::GoogleImageNode;
+  use artflow::provider::openai::OpenAiImageNode;
+  use artflow::provider::{ProviderContext, ProviderDispatchError, ProviderNode};
+  use base64::Engine as _;
+  use wiremock::matchers::{header, method, path};
+  use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+  let rt = tokio::runtime::Runtime::new().unwrap();
+  rt.block_on(async {
+    let server = MockServer::start().await;
+
+    // Build an incompressible valid PNG whose base64 JSON payload exceeds ureq's default 10 MB cap.
+    let mut big_rgba = vec![0u8; 1600 * 1600 * 4];
+    let mut rng: u32 = 0x1234_5678;
+    for chunk in big_rgba.chunks_exact_mut(4) {
+      rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+      chunk[0] = (rng >> 24) as u8;
+      chunk[1] = (rng >> 16) as u8;
+      chunk[2] = (rng >> 8) as u8;
+      chunk[3] = 255;
+    }
+    let big_png =
+      ImageData::new(1600, 1600, ColorSpace::Srgb, AlphaMode::Straight, big_rgba)
+        .unwrap()
+        .encode_png()
+        .unwrap();
+    let big_b64 = base64::engine::general_purpose::STANDARD.encode(&big_png);
+    assert!(
+      big_b64.len() > 10 * 1024 * 1024,
+      "expected >10 MB base64 response payload, got {} bytes",
+      big_b64.len()
+    );
+
+    let small_png = ImageData::new(
+      4,
+      4,
+      ColorSpace::Srgb,
+      AlphaMode::Straight,
+      vec![40, 180, 220, 255].repeat(16),
+    )
+    .unwrap();
+    let small_png_bytes = small_png.encode_png().unwrap();
+    let small_b64 = base64::engine::general_purpose::STANDARD.encode(&small_png_bytes);
+
+    // 1. Google >10 MB valid PNG response + x-goog-api-key header + JSON body assertion.
+    Mock::given(method("POST"))
+      .and(path("/v1beta/models/mock-big:generateContent"))
+      .and(header("x-goog-api-key", "goog-wire-secret"))
+      .and(|req: &Request| {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        body["contents"][0]["parts"][0]["text"] == "paint a crystal"
+          && body["contents"][0]["parts"][1]["inlineData"]["mimeType"] == "image/png"
+      })
+      .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        "modelVersion": "mock-big-v1",
+        "responseId": "goog-big-1",
+        "candidates": [{
+          "content": { "parts": [{ "inlineData": { "mimeType": "image/png", "data": big_b64 } }] }
+        }]
+      })))
+      .expect(1)
+      .mount(&server)
+      .await;
+
+    // 2. Google 429 error echoing secret -> must redact.
+    Mock::given(method("POST"))
+      .and(path("/v1beta/models/mock-429:generateContent"))
+      .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+        "error": { "message": "Quota exceeded for goog-wire-secret" }
+      })))
+      .expect(1)
+      .mount(&server)
+      .await;
+
+    // 3. Google dropped connection -> UnknownOutcome, never retried.
+    Mock::given(method("POST"))
+      .and(path("/v1beta/models/mock-drop:generateContent"))
+      .respond_with_err(|_: &Request| {
+        std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset")
+      })
+      .expect(1)
+      .mount(&server)
+      .await;
+
+    // 4. OpenAI /v1/images/generations JSON request.
+    Mock::given(method("POST"))
+      .and(path("/v1/images/generations"))
+      .and(header("authorization", "Bearer oai-wire-secret"))
+      .and(|req: &Request| {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        body["model"] == "mock-oai" && body["prompt"] == "minimal badge"
+      })
+      .respond_with(
+        ResponseTemplate::new(200)
+          .insert_header("x-request-id", "req-oai-gen-1")
+          .set_body_json(json!({
+            "created": 1700000001,
+            "data": [{ "b64_json": small_b64 }]
+          })),
+      )
+      .expect(1)
+      .mount(&server)
+      .await;
+
+    // 5. OpenAI /v1/images/edits binary multipart upload (closure matcher for non-UTF-8 PNG bytes).
+    Mock::given(method("POST"))
+      .and(path("/v1/images/edits"))
+      .and(header("authorization", "Bearer oai-wire-secret"))
+      .and(|req: &Request| {
+        let is_multipart = req
+          .headers
+          .get("content-type")
+          .and_then(|v| v.to_str().ok())
+          .is_some_and(|ct| ct.starts_with("multipart/form-data; boundary="));
+        let has_filename = req
+          .body
+          .windows(b"filename=\"input_0.png\"".len())
+          .any(|w| w == b"filename=\"input_0.png\"");
+        let has_png_magic = req
+          .body
+          .windows(8)
+          .any(|w| w == b"\x89PNG\r\n\x1a\n");
+        is_multipart && has_filename && has_png_magic
+      })
+      .respond_with(
+        ResponseTemplate::new(200)
+          .insert_header("x-request-id", "req-oai-edit-1")
+          .set_body_json(json!({
+            "created": 1700000002,
+            "data": [{ "b64_json": small_b64 }]
+          })),
+      )
+      .expect(1)
+      .mount(&server)
+      .await;
+
+    let base_uri = server.uri();
+    let small_png_clone = small_png.clone();
+
+    // Run sync ureq dispatch inside spawn_blocking so wiremock's tokio server responds freely.
+    tokio::task::spawn_blocking(move || {
+      let make_node = |uses: &str, model: &str| artflow::graph::ResolvedNode {
+        id: "paint".into(),
+        title: "Paint".into(),
+        group: None,
+        hidden: false,
+        preview_only: false,
+        ui: None,
+        uses: uses.into(),
+        category: "Provider".into(),
+        execution_class: artflow::graph::ExecutionClass::Provider,
+        secret_name: None,
+        live_preview: false,
+        inputs: vec![],
+        outputs: vec![],
+        bindings: std::collections::BTreeMap::new(),
+        params: std::collections::BTreeMap::from([("model".into(), json!(model))]),
+        resolved_file: None,
+        resolved_files: vec![],
+        display_file: None,
+        display_files: vec![],
+      };
+
+      let google = GoogleImageNode::with_transport_base(&base_uri);
+      let g_inputs = std::collections::BTreeMap::from([
+        ("prompt".into(), artflow::Value::Text("paint a crystal".into())),
+        ("images".into(), artflow::Value::List(vec![artflow::Value::Image(small_png_clone.clone())])),
+      ]);
+
+      // Google >10 MB success (canonical endpoint stays production host!).
+      let node_big = make_node("google.generate_image@1", "mock-big");
+      let frozen_big = google
+        .freeze_request(&ProviderContext {
+          node: &node_big,
+          inputs: &g_inputs,
+          params: &node_big.params,
+        })
+        .unwrap();
+      assert!(frozen_big.endpoint.starts_with("https://generativelanguage.googleapis.com/"));
+      let resp = google.dispatch(&frozen_big, Some("goog-wire-secret")).unwrap();
+      assert_eq!(resp.provider_request_id.as_deref(), Some("goog-big-1"));
+      let decoded = ImageData::decode_png(&resp.png_bytes).unwrap();
+      assert_eq!((decoded.width, decoded.height), (1600, 1600));
+
+      // Google 429 redaction.
+      let node_429 = make_node("google.generate_image@1", "mock-429");
+      let frozen_429 = google
+        .freeze_request(&ProviderContext {
+          node: &node_429,
+          inputs: &g_inputs,
+          params: &node_429.params,
+        })
+        .unwrap();
+      match google.dispatch(&frozen_429, Some("goog-wire-secret")) {
+        Err(ProviderDispatchError::Rejected { message, .. }) => {
+          assert!(!message.contains("goog-wire-secret"), "secret leaked: {message}");
+          assert!(message.contains("[REDACTED]"), "expected redacted token: {message}");
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+      }
+
+      // Google dropped connection -> UnknownOutcome.
+      let node_drop = make_node("google.generate_image@1", "mock-drop");
+      let frozen_drop = google
+        .freeze_request(&ProviderContext {
+          node: &node_drop,
+          inputs: &g_inputs,
+          params: &node_drop.params,
+        })
+        .unwrap();
+      match google.dispatch(&frozen_drop, Some("goog-wire-secret")) {
+        Err(ProviderDispatchError::UnknownOutcome { .. }) => {}
+        other => panic!("expected UnknownOutcome, got {other:?}"),
+      }
+
+      // OpenAI generations JSON.
+      let openai = OpenAiImageNode::with_transport_base(&base_uri);
+      let node_oai = make_node("openai.generate_image@1", "mock-oai");
+      let oai_gen_inputs = std::collections::BTreeMap::from([(
+        "prompt".into(),
+        artflow::Value::Text("minimal badge".into()),
+      )]);
+      let frozen_gen = openai
+        .freeze_request(&ProviderContext {
+          node: &node_oai,
+          inputs: &oai_gen_inputs,
+          params: &node_oai.params,
+        })
+        .unwrap();
+      assert_eq!(frozen_gen.endpoint, "https://api.openai.com/v1/images/generations");
+      let resp_gen = openai.dispatch(&frozen_gen, Some("oai-wire-secret")).unwrap();
+      assert_eq!(resp_gen.provider_request_id.as_deref(), Some("req-oai-gen-1"));
+      assert_eq!(ImageData::decode_png(&resp_gen.png_bytes).unwrap().width, 4);
+
+      // OpenAI edits multipart with binary PNG.
+      let oai_edit_inputs = std::collections::BTreeMap::from([
+        ("prompt".into(), artflow::Value::Text("recolor badge".into())),
+        ("images".into(), artflow::Value::List(vec![artflow::Value::Image(small_png_clone)])),
+      ]);
+      let frozen_edit = openai
+        .freeze_request(&ProviderContext {
+          node: &node_oai,
+          inputs: &oai_edit_inputs,
+          params: &node_oai.params,
+        })
+        .unwrap();
+      assert_eq!(frozen_edit.endpoint, "https://api.openai.com/v1/images/edits");
+      let resp_edit = openai.dispatch(&frozen_edit, Some("oai-wire-secret")).unwrap();
+      assert_eq!(resp_edit.provider_request_id.as_deref(), Some("req-oai-edit-1"));
+    })
+    .await
+    .unwrap();
+  });
+}

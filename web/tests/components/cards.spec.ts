@@ -1,0 +1,87 @@
+import { expect, test } from '@playwright/test';
+import { assertUiInvariants, attachErrorCollector, saveSheet } from '../helpers/invariants.ts';
+
+test.describe('Isolated node card gallery & invariants', () => {
+  for (const sheet of ['cards-text', 'cards-controls', 'cards-status'] as const) {
+    test(`sheet "${sheet}" renders cleanly with zero overflow, clipping, or socket drift`, async ({
+      page,
+    }) => {
+      const errors = attachErrorCollector(page);
+      await page.goto(`/harness.html?sheet=${sheet}`);
+      await expect(page.locator('.node-card').first()).toBeVisible();
+      if (sheet === 'cards-text') {
+        // Wait for async source drafts to hydrate inline textareas.
+        await expect(page.locator('[data-fixture="text-empty-editable"] textarea')).toBeVisible();
+        await expect(page.locator('[data-fixture="yaml-wrapping-lines"] textarea')).toBeVisible();
+      }
+      await assertUiInvariants(page, { checkClipping: true });
+      await saveSheet(page, sheet);
+      errors.assertNoErrors();
+    });
+  }
+
+  test('inline text editing marks dirty, discards cleanly, and saves through NodeDraftStore', async ({
+    page,
+  }) => {
+    const errors = attachErrorCollector(page);
+    await page.goto('/harness.html?fixture=text-empty-editable');
+    const card = page.locator('.node-card[data-node="extra_empty"]');
+    const textarea = card.locator('textarea.card-inline-text');
+    await expect(textarea).toHaveAttribute('placeholder', 'Empty');
+
+    await textarea.fill('Add rim lighting');
+    await expect(card).toHaveClass(/\bdirty\b/);
+    await expect(card.locator('.card-dirty-bar')).toBeVisible();
+
+    // Discard restores clean state.
+    await card.getByRole('button', { name: 'Discard' }).click();
+    await expect(textarea).toHaveValue('');
+    await expect(card).not.toHaveClass(/\bdirty\b/);
+
+    // Edit and save pushes through DraftTransport.save().
+    await textarea.fill('Crisp silhouette');
+    await card.getByRole('button', { name: 'Save & commit' }).click();
+    await expect(card).not.toHaveClass(/\bdirty\b/);
+    const saved = await page.evaluate(
+      () => (window as unknown as { __harnessSaved: Array<{ value: unknown }> }).__harnessSaved
+    );
+    expect(saved).toHaveLength(1);
+    expect(saved[0].value).toBe('Crisp silhouette');
+
+    await assertUiInvariants(page);
+    errors.assertNoErrors();
+  });
+
+  test('inline color swatch validates hex and blocks saving invalid values', async ({ page }) => {
+    const errors = attachErrorCollector(page);
+    await page.goto('/harness.html?fixture=color-swatch-valid');
+    const card = page.locator('.node-card[data-node="color_primary"]');
+    const hexInput = card.locator('input.card-hex-input');
+    await expect(hexInput).toHaveValue('#ffd91a');
+
+    await hexInput.fill('#nothex');
+    await expect(card.locator('.card-dirty-err')).toContainText('six-digit hex');
+    await expect(card.getByRole('button', { name: 'Save & commit' })).toBeDisabled();
+
+    await hexInput.fill('#38bdf8');
+    await expect(card.locator('.card-dirty-err')).toHaveCount(0);
+    await expect(card.getByRole('button', { name: 'Save & commit' })).toBeEnabled();
+
+    await assertUiInvariants(page);
+    errors.assertNoErrors();
+  });
+
+  test('inline scalar slider updates draft value', async ({ page }) => {
+    const errors = attachErrorCollector(page);
+    await page.goto('/harness.html?fixture=scalar-bounded');
+    const card = page.locator('.node-card[data-node="scalar_a"]');
+    const numInput = card.locator('input[type="number"]');
+    await expect(numInput).toHaveValue('6.5');
+
+    await numInput.fill('9.5');
+    await expect(card).toHaveClass(/\bdirty\b/);
+    await card.getByRole('button', { name: 'Save & commit' }).click();
+    await expect(card).not.toHaveClass(/\bdirty\b/);
+    errors.assertNoErrors();
+  });
+});

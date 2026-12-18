@@ -5,8 +5,7 @@ import { keyed } from 'lit/directives/keyed.js';
 import { diffLines } from 'diff';
 import { LitElement, css, html, nothing, svg } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
-import baseControlsCss from './base-controls.css?inline';
-import './styles.css';
+import { initArtflowTheme } from './theme';
 import { nodeSize, socketColor } from './graph-node';
 import { GraphViewport } from './viewport';
 import { submitRun, sameNode, type RunTarget, type SendRun } from './execution';
@@ -23,7 +22,6 @@ import {
   resolvePreviewBg,
   type ArtflowNodeUiApi,
 } from './node-ui';
-import { registerStandardNodeUis } from './std-nodes-ui';
 import type {
   AttemptRecord,
   ColorSwatch,
@@ -37,24 +35,7 @@ import type {
   StoreEvent,
 } from './types';
 
-function createThemeSheet(): CSSStyleSheet | null {
-  if (
-    typeof CSSStyleSheet === 'undefined' ||
-    typeof document === 'undefined' ||
-    !('replaceSync' in CSSStyleSheet.prototype)
-  ) {
-    return null;
-  }
-  const sheet = new CSSStyleSheet();
-  sheet.replaceSync(baseControlsCss);
-  if (Array.isArray(document.adoptedStyleSheets)) {
-    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
-  }
-  return sheet;
-}
-
-const themeSheet = createThemeSheet();
-registerStandardNodeUis();
+const themeSheet = initArtflowTheme();
 
 const nodeUiApi: ArtflowNodeUiApi = {
   LitElement,
@@ -581,6 +562,18 @@ export class ArtflowApp extends LitElement {
     `;
   }
 
+  private transferMobileFocusIfCanvasHidden() {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !active.closest('.canvas-wrap')) return;
+    const wrap = this.querySelector<HTMLElement>('.canvas-wrap');
+    if (wrap && wrap.clientWidth > 0) return;
+    active.blur();
+    const target = this.querySelector<HTMLElement>(
+      '.sidebar textarea, .sidebar input:not([type="range"]), .sidebar .cm-content, .sidebar .panel-top button'
+    );
+    target?.focus();
+  }
+
   private selectNode(id: string | null) {
     if (id === this.selectedNodeId && this.sidebarTab === 'inspector') return;
     this.selectedNodeId = id;
@@ -591,6 +584,7 @@ export class ArtflowApp extends LitElement {
     void this.updateComplete.then(() => {
       const panel = this.querySelector('.panel-body');
       if (panel) panel.scrollTop = 0;
+      if (id) this.transferMobileFocusIfCanvasHidden();
       const n = id && this.layout?.nodes[id];
       if (n) this.viewport.reveal(n);
     });
@@ -1176,6 +1170,9 @@ ${JSON.stringify(
             @click=${() => {
               this.selectedNodeId = null;
               this.sidebarTab = this.sidebarTab === 'history' ? 'inspector' : 'history';
+              if (this.sidebarTab === 'history') {
+                void this.updateComplete.then(() => this.transferMobileFocusIfCanvasHidden());
+              }
             }}
           >
             <svg
@@ -1215,6 +1212,7 @@ ${JSON.stringify(
                       (g) => html`
                         <div
                           class="group-frame"
+                          data-group=${g.id}
                           style="left:${g.x}px; top:${g.y}px; width:${g.w}px; height:${g.h}px; border-color:${hexToRgba(g.color, 0.29)}; background:${hexToRgba(g.color, 0.04)};"
                         >
                           <div class="group-label" style="color:${g.color};">${g.title}</div>

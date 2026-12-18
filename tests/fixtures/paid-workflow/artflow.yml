@@ -1,0 +1,9 @@
+format: 1
+project_id: paid-workflow-e2e
+default_target: paid:study
+source_roots:
+  - .
+owned_dirs: []
+pipelines:
+  paid: paid/pipeline.yml
+exports: {}
