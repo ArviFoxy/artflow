@@ -1,3 +1,5 @@
+interface Bounds { x: number; y: number; w: number; h: number }
+
 interface Drag {
   id: number;
   x: number;
@@ -28,15 +30,20 @@ export class GraphViewport {
   private drag?: Drag;
   private touches = new Map<number, TouchPoint>();
   private pinched = false;
-  private suppressClickUntil = 0;
+  private suppressedPointers = new Set<number>();
+  private selection?: Bounds;
+  private spaceDown = false;
+  private spaceDragged = false;
 
   connect(wrap: HTMLElement) {
     this.wrap = wrap;
     this.stage = wrap.querySelector('.canvas-stage')!;
     this.level = wrap.querySelector('.zoom-level')!;
     this.wrap.addEventListener?.('click', this.blockDraggedClick, true);
+    this.wrap.addEventListener?.('pointerdown', this.pointerDown, true);
     this.resize = new ResizeObserver(() => {
-      if (this.followFit) this.fit();
+      if (this.selection) this.reveal(this.selection);
+      else if (this.followFit) this.fit();
     });
     this.resize.observe(wrap);
     this.schedule();
@@ -44,6 +51,7 @@ export class GraphViewport {
 
   disconnect() {
     this.wrap?.removeEventListener?.('click', this.blockDraggedClick, true);
+    this.wrap?.removeEventListener?.('pointerdown', this.pointerDown, true);
     this.resize?.disconnect();
     this.touches.clear();
     this.pinched = false;
@@ -53,8 +61,9 @@ export class GraphViewport {
   }
 
   private blockDraggedClick = (event: MouseEvent) => {
-    if (Date.now() <= this.suppressClickUntil) {
-      this.suppressClickUntil = 0;
+    if ((event.target as Element).closest('.canvas-hud')) return;
+    const id = (event as PointerEvent).pointerId;
+    if (this.suppressedPointers.delete(id) || (event.detail === 0 && this.spaceDragged)) {
       event.stopPropagation();
       event.preventDefault();
     }
@@ -69,37 +78,65 @@ export class GraphViewport {
   private paint = () => {
     this.frame = null;
     this.stage.style.transform = `translate(${this.x}px, ${this.y}px) scale(${this.scale})`;
+    this.wrap.classList.toggle?.('overview', this.scale < 0.45);
     const label = Math.round(this.scale * 100) + '%';
     if (this.level.textContent !== label) this.level.textContent = label;
   };
 
   setGraph({width, height}: {width: number; height: number}, reset: boolean) {
     this.graph = {width, height};
-    if (reset || this.followFit) this.fit();
+    if (reset) this.fit();
+    else if (this.selection) this.reveal(this.selection);
+    else if (this.followFit) this.fit();
   }
 
   fit = () => {
     if (!this.graph) return;
     const {clientWidth: w, clientHeight: h} = this.wrap;
-    if (!w || !h) return;
     this.followFit = true;
+    if (!w || !h) return;
     const {width, height} = this.graph;
-    this.scale = Math.max(0.2, Math.min(1, (w - 48) / width, (h - 48) / height));
+    this.scale = Math.min(1, Math.max(1, w - 48) / width, Math.max(1, h - 48) / height);
     this.x = Math.round((w - width * this.scale) / 2);
     this.y = Math.round((h - height * this.scale) / 2);
     this.schedule();
   };
 
-  reveal({x, w}: {x: number; w: number}) {
-    if (this.followFit) return;
-    const left = x * this.scale + this.x;
-    const right = left + w * this.scale;
-    this.x += Math.max(24 - left, Math.min(0, this.wrap.clientWidth - 30 - right));
+  select(bounds?: Bounds) {
+    this.selection = bounds;
+    if (bounds) this.reveal(bounds);
+  }
+
+  reveal({x, y, w, h}: Bounds) {
+    const {clientWidth: width, clientHeight: height} = this.wrap;
+    if (!width || !height) return;
+    const adjust = (start: number, size: number, limit: number) =>
+      Math.max(16 - start, Math.min(0, limit - 16 - start - size * this.scale));
+    this.x += adjust(x * this.scale + this.x, w, width);
+    this.y += adjust(y * this.scale + this.y, h, height - 54);
     this.schedule();
   }
 
+  focusSelected = () => {
+    if (!this.selection) return;
+    const {x, y, w, h} = this.selection;
+    const {clientWidth: width, clientHeight: height} = this.wrap;
+    this.followFit = false;
+    this.scale = Math.min(1, (width - 40) / w, (height - 90) / h);
+    this.x = width / 2 - (x + w / 2) * this.scale;
+    this.y = (height - 54) / 2 - (y + h / 2) * this.scale;
+    this.schedule();
+  };
+
+  panKey(down: boolean) {
+    this.spaceDown = down;
+    if (down) this.spaceDragged = false;
+    else setTimeout(() => (this.spaceDragged = false), 0);
+    return this.spaceDragged;
+  }
+
   private zoomAt(scale: number, x: number, y: number) {
-    const next = Math.max(0.18, Math.min(2.5, scale));
+    const next = Math.max(Math.min(0.18, this.scale), Math.min(2.5, scale));
     if (next === this.scale) return;
     this.followFit = false;
     const ratio = next / this.scale;
@@ -131,8 +168,10 @@ export class GraphViewport {
   pointerDown = (event: PointerEvent) => {
     const isTouch = event.pointerType === 'touch';
     const target = event.target as Element | null;
+    this.suppressedPointers.clear();
+    if (target?.closest?.('.canvas-hud')) return;
     if (isTouch) {
-      if (target?.closest?.('.canvas-hud, direction-dial, input, select, button, .card-dirty-bar')) {
+      if (target?.closest?.('direction-dial[editable], input, select, button:not(.node-activate)')) {
         return;
       }
       const scrollable = target?.closest?.('textarea, .node-content') as HTMLElement | null;
@@ -168,8 +207,13 @@ export class GraphViewport {
       return;
     }
 
-    if (this.drag || event.button !== 0 || !event.isPrimary) return;
-    if (target?.closest?.('.node-card, .canvas-hud')) return;
+    const pan = event.button === 1 || (event.button === 0 && this.spaceDown);
+    if (this.drag || (!pan && event.button !== 0) || !event.isPrimary) return;
+    if (!pan && target?.closest?.('.node-card')) return;
+    if (pan) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
     this.capture(event.pointerId);
     this.drag = {
       id: event.pointerId,
@@ -177,7 +221,7 @@ export class GraphViewport {
       y: event.clientY,
       moved: false,
       touch: false,
-      onCard: false,
+      onCard: pan,
       captured: true,
     };
     this.wrap.classList.add('dragging');
@@ -224,6 +268,7 @@ export class GraphViewport {
     if (!drag.moved && dx * dx + dy * dy < threshold) return;
     if (!drag.moved) {
       drag.moved = true;
+      if (this.spaceDown) this.spaceDragged = true;
       if (!drag.captured) {
         this.capture(event.pointerId);
         drag.captured = true;
@@ -243,7 +288,7 @@ export class GraphViewport {
     if (this.touches.has(event.pointerId)) {
       this.touches.delete(event.pointerId);
       if (this.pinched) {
-        this.suppressClickUntil = Date.now() + 400;
+        this.suppressedPointers.add(event.pointerId);
         if (this.touches.size === 0) this.pinched = false;
         return false;
       }
@@ -253,7 +298,7 @@ export class GraphViewport {
     const moved = this.drag.moved;
     const onCard = this.drag.onCard;
     if (moved && onCard) {
-      this.suppressClickUntil = Date.now() + 400;
+      this.suppressedPointers.add(event.pointerId);
     }
     this.endDrag();
     return !moved && !onCard;

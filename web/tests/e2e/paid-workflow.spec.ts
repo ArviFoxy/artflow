@@ -7,10 +7,13 @@ test('offline paid viewer disables paid execution without secrets', async ({ pag
   try {
     const errors = attachErrorCollector(page);
     await page.goto(srv.url);
-    await page.locator('[data-node="paint_ok"]').click();
+    await page.locator('[data-node="study"]').click();
+    await expect(page.getByText('Run node')).toBeDisabled();
+    await expect(page.locator('.billing')).toContainText('Google Paint');
+    await page.getByText('Open upstream provider').click();
     await expect(page.locator('.sidebar .billing')).toContainText('--secret google=');
     await expect(
-      page.getByRole('button', { name: 'Run with all stale dependencies' })
+      page.getByRole('button', { name: 'Generate', exact: true })
     ).toBeDisabled();
     const attempts = await (await page.request.get(`${srv.url}/api/v1/attempts`)).json();
     expect(attempts.attempts).toHaveLength(0);
@@ -48,11 +51,18 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     // 1. One-click run on Google paid node dispatches via wiremock and renders PNG.
     const paintOk = page.locator('[data-node="paint_ok"]');
     await paintOk.click();
-    const runBtn = page.getByRole('button', { name: 'Run with all stale dependencies' });
+    const runBtn = page.locator('.run-node');
+    await expect(runBtn).toHaveText('Generate · 1 paid request');
     await expect(runBtn).toBeEnabled();
+    let refreshes = 0;
+    page.on('request', r => {
+      if (r.url().endsWith('/api/v1/project')) refreshes++;
+    });
     await runBtn.click();
     await expect(paintOk.locator('img.node-thumb')).toBeVisible({ timeout: 10_000 });
 
+    await expect(runBtn).toHaveText('Generate again · 1 paid request');
+    expect(refreshes).toBe(1);
     let attempts = await getAttempts();
     expect(attempts.filter((a) => a.node_id === 'paint_ok')).toHaveLength(1);
     expect(attempts[0].outcome).toBe('succeeded');
@@ -75,7 +85,18 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     const prevVersionBtn = page.locator('.sidebar .versions .version > button').first();
     await expect(prevVersionBtn).toBeVisible();
     await prevVersionBtn.click();
-    await expect(page.locator('.sidebar image-comparison')).toBeVisible();
+    await page.getByRole('button', { name: 'Enlarge comparison' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.locator('time')).toHaveCount(2);
+    await expect(dialog.locator('.dimensions')).toHaveText(['48 × 48 px', '48 × 48 px']);
+    await dialog.getByText('4×').click();
+    await dialog.getByText('Pixelated').click();
+    await dialog.getByLabel('light background').click();
+    await expect(dialog.locator('.comparison-image.bg-light.pan')).toHaveCount(2);
+    await expect(dialog.locator('img').first()).toHaveCSS('image-rendering', 'pixelated');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('.sidebar')).toBeVisible();
 
     // 4. OpenAI text-only generation (JSON) and image-attached edit (multipart).
     await page.locator('[data-node="paint_oai_gen"]').click();
@@ -84,6 +105,7 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
       timeout: 10_000,
     });
 
+    await page.getByTitle('Fit graph').click();
     await page.locator('[data-node="paint_oai_edit"]').click();
     await runBtn.click();
     await expect(page.locator('[data-node="paint_oai_edit"] img.node-thumb')).toBeVisible({
@@ -93,12 +115,14 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     // 5. Upstream prompt edit marks paint_ok stale while keeping its last good image visible.
     const promptCard = page.locator('[data-node="prompt_ok"]');
     await promptCard.locator('textarea.card-inline-text').fill('Updated badge prompt.');
-    await promptCard.getByRole('button', { name: 'Save & commit' }).click();
+    await page.locator('.draft-toggle').click();
+    await page.locator('#drafts').getByRole('button', { name: 'Save & commit' }).click();
     await expect(paintOk).toHaveClass(/\bstale\b/);
     await expect(paintOk.locator('img.node-thumb')).toBeVisible();
 
     // 6. Error paths: Google 429 (redacted), OpenAI 500 (redacted), Bad PNG (rejected), Drop (unknown, 1 call).
     for (const errNode of ['paint_429', 'paint_oai_500', 'paint_bad', 'paint_drop']) {
+      await page.getByTitle('Fit graph').click();
       await page.locator(`[data-node="${errNode}"]`).click();
       await runBtn.click();
       await expect
@@ -126,6 +150,17 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     expect(byNode('paint_drop')).toHaveLength(1);
     expect(byNode('paint_drop')[0].outcome).toBe('unknown');
 
+    await expect(page.getByRole('alert')).toContainText('provider may have billed');
+    await expect(runBtn).toHaveText('Send another paid request');
+    await page.getByRole('button', { name: 'View attempt' }).click();
+    await expect(page.locator('.attempt.active')).toContainText('unknown');
+    await expect(page.locator('.attempt.active')).toBeFocused();
+    await page.getByRole('button', { name: 'Runs', exact: true }).click();
+    await expect(page.getByLabel('History filter')).toHaveValue('current');
+    await expect(page.locator('.run-summary')).toHaveCount(attempts.length + 1);
+    await expect(page.getByText('View preparation')).toHaveCount(attempts.length);
+    await expect(page.locator('.run-item.active .provenance code')).toHaveText(/^[a-f0-9]{7}$/);
+    await expect(page.locator('.run-item.active .provenance')).toContainText('Live');
     await page.keyboard.press('Escape');
     await assertUiInvariants(page, { checkOverlaps: true, checkGroups: true, checkClipping: true });
     await saveSheet(page, 'e2e-paid-workflow', false);

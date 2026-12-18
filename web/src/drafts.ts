@@ -17,6 +17,9 @@ export interface NodeDraftState {
   loaded: boolean;
   saving: boolean;
   source?: SourcePayload;
+  disk?: SourcePayload;
+  invalidInput?: string;
+  diagnostic?: { from: number; to: number };
   isColor: boolean;
   value: unknown;
   initialText: string;
@@ -27,6 +30,15 @@ export interface NodeDraftState {
   version: number;
   editSeq: number;
   loadSeq: number;
+}
+
+export function sourceText(src: SourcePayload): string {
+  return src.text || isHexColor(src.value) ? String(src.value) : stringify(src.value).trimEnd();
+}
+
+export function canSave(draft: NodeDraftState) {
+  return !!draft.source && !draft.saving && !draft.error && !draft.disk &&
+    draft.initialText !== draft.draftText;
 }
 
 export function draftKey(pipelineId: string, nodeId: string): string {
@@ -106,7 +118,7 @@ export class NodeDraftStore {
   }
 
   private recomputeDirty(state: NodeDraftState) {
-    state.dirty = state.saving || state.draftText !== state.initialText || !!state.error;
+    state.dirty = !!state.disk || state.saving || state.draftText !== state.initialText || !!state.error;
   }
 
   get(pipelineId: string, nodeId: string): NodeDraftState | undefined {
@@ -135,8 +147,8 @@ export class NodeDraftStore {
     return false;
   }
 
-  dirtyNodesFor(pipelineId: string): NodeDraftState[] {
-    return Array.from(this.drafts.values()).filter((d) => d.pipelineId === pipelineId && d.dirty);
+  dirtyNodesFor(pipelineId?: string): NodeDraftState[] {
+    return Array.from(this.drafts.values()).filter((d) => (!pipelineId || d.pipelineId === pipelineId) && d.dirty);
   }
 
   async ensureLoaded(pipelineId: string, nodeId: string, force = false): Promise<NodeDraftState> {
@@ -170,7 +182,7 @@ export class NodeDraftStore {
     const reqEditSeq = state.editSeq;
     const reqLoadSeq = ++state.loadSeq;
     state.loading = true;
-    state.message = '';
+    if (!state.loaded) state.message = '';
     this.drafts.set(key, state);
     this.emit();
 
@@ -178,19 +190,28 @@ export class NodeDraftStore {
     task = this.transport
       .read(endpoint)
       .then((src) => {
-        // Drop stale responses and never clobber edits typed while this request was in flight.
-        if (reqLoadSeq !== state.loadSeq || reqEditSeq !== state.editSeq || state.dirty) {
+        if (reqLoadSeq !== state.loadSeq) return state;
+        state.loading = false;
+        // A read may finish after typing starts. Only compare revisions in that case.
+        if (state.dirty || reqEditSeq !== state.editSeq) {
+          if (!state.saving && state.source) {
+            state.disk = state.source.revision !== src.revision ? src : undefined;
+            this.recomputeDirty(state);
+            this.emit();
+          }
           return state;
         }
         state.source = src;
         state.isColor = !src.text && isHexColor(src.value);
         state.value = src.value;
-        const text = state.isColor || src.text ? String(src.value) : stringify(src.value).trimEnd();
+        const text = sourceText(src);
+        state.disk = undefined;
+        state.invalidInput = undefined;
+        state.diagnostic = undefined;
         state.initialText = text;
         state.draftText = text;
         state.error = '';
         state.message = '';
-        state.loading = false;
         state.loaded = true;
         state.version++;
         this.recomputeDirty(state);
@@ -215,12 +236,12 @@ export class NodeDraftStore {
     return task;
   }
 
-  /** Reloads every clean loaded draft after an external disk change while keeping dirty drafts intact. */
+  /** Refresh clean sources and compare dirty drafts with their current disk revision. */
   async reloadCleanDrafts(pipelineId?: string) {
     const jobs: Promise<unknown>[] = [];
     for (const d of this.drafts.values()) {
       if (pipelineId && d.pipelineId !== pipelineId) continue;
-      if (!d.dirty && !d.saving && d.loaded) {
+      if (!d.saving && d.loaded) {
         jobs.push(this.ensureLoaded(d.pipelineId, d.nodeId, true));
       }
     }
@@ -244,6 +265,7 @@ export class NodeDraftStore {
     if (!state || !state.source || state.saving) return;
     state.editSeq++;
     if (!rawHex) {
+      state.draftText = '';
       state.error = 'Enter a six-digit hex color';
       this.recomputeDirty(state);
       this.emit();
@@ -265,12 +287,13 @@ export class NodeDraftStore {
     this.emit();
   }
 
-  setStructuredValue(pipelineId: string, nodeId: string, nextValue: unknown, error = '') {
+  setStructuredValue(pipelineId: string, nodeId: string, nextValue: unknown, error = '', invalidInput?: string) {
     const state = this.get(pipelineId, nodeId);
     if (!state || !state.source || state.saving) return;
     state.editSeq++;
     state.value = nextValue;
     state.draftText = state.isColor || state.source.text ? String(nextValue) : stringify(nextValue).trimEnd();
+    state.invalidInput = invalidInput;
     state.error = error;
     state.message = '';
     this.recomputeDirty(state);
@@ -282,11 +305,21 @@ export class NodeDraftStore {
     if (!state || !state.source || state.saving) return;
     state.editSeq++;
     state.draftText = rawYaml;
+    state.diagnostic = undefined;
     state.message = '';
     try {
       const doc = parseDocument(rawYaml);
-      if (doc.errors.length) throw doc.errors[0];
-      if (doc.warnings.length) throw doc.warnings[0];
+      const issue = doc.errors[0] ?? doc.warnings[0];
+      if (issue) {
+        const [from, to] = issue.pos;
+        const pos = issue.linePos?.[0];
+        state.diagnostic = { from: Math.min(from, rawYaml.length), to: Math.min(to, rawYaml.length) };
+        const message = issue.message.split('\n')[0].replace(/ at line \d+, column \d+:?$/, '');
+        state.error = pos ? `Line ${pos.line}, column ${pos.col} · ${message}` : message;
+        this.recomputeDirty(state);
+        this.emit();
+        return;
+      }
       const next = doc.toJS({ maxAliasCount: 0 });
       if (JSON.stringify(next) === JSON.stringify(state.source.value)) {
         if (rawYaml === state.initialText) {
@@ -310,6 +343,14 @@ export class NodeDraftStore {
   discard(pipelineId: string, nodeId: string) {
     const state = this.get(pipelineId, nodeId);
     if (!state || state.saving) return;
+    if (state.disk) {
+      state.source = state.disk;
+      state.isColor = !state.source.text && isHexColor(state.source.value);
+      state.initialText = sourceText(state.source);
+      state.disk = undefined;
+    }
+    state.invalidInput = undefined;
+    state.diagnostic = undefined;
     if (state.source) {
       state.value = state.source.value;
       state.draftText = state.initialText;
@@ -325,7 +366,7 @@ export class NodeDraftStore {
 
   async save(pipelineId: string, nodeId: string): Promise<boolean> {
     const state = this.get(pipelineId, nodeId);
-    if (!state || !state.source || state.saving || state.error || state.initialText === state.draftText) {
+    if (!state?.source || !canSave(state)) {
       return false;
     }
     state.saving = true;
@@ -356,6 +397,7 @@ export class NodeDraftStore {
       state.message = String(e);
       this.recomputeDirty(state);
       this.emit();
+      await this.ensureLoaded(pipelineId, nodeId, true);
       return false;
     }
   }

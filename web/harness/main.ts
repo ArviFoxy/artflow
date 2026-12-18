@@ -2,6 +2,7 @@ import { html, render } from 'lit';
 import { initArtflowTheme } from '../src/theme';
 import { nodeSize } from '../src/node-ui';
 import { NodeDraftStore, type DraftTransport, type SourcePayload } from '../src/drafts';
+import { draftActions } from '../src/draft-actions';
 import '../src/graph-node';
 import '../src/source-editor';
 import '../src/direction-dial';
@@ -98,7 +99,6 @@ async function mountCardSheet(root: HTMLElement, fixtures: CardFixture[], sheet:
           ${fixtures.map((f) => {
             const sz = nodeSize(f.node, f.content, !!f.imageUrl);
             const draft = store.get('harness', f.node.id);
-            const extraBottom = draft?.dirty ? 78 : 8;
             return html`
               <section
                 class="h-tile"
@@ -108,7 +108,7 @@ async function mountCardSheet(root: HTMLElement, fixtures: CardFixture[], sheet:
                 <div class="h-tile-title">${f.id} — ${f.label}</div>
                 <div
                   class="h-card-stage"
-                  style="width:${sz.w + 20}px; height:${sz.h + extraBottom}px; padding-left:10px;"
+                  style="width:${sz.w + 20}px; height:${sz.h + 8}px; padding-left:10px;"
                 >
                   <graph-node
                     pipelineId="harness"
@@ -128,6 +128,7 @@ async function mountCardSheet(root: HTMLElement, fixtures: CardFixture[], sheet:
                     .stale=${!!f.stale}
                   ></graph-node>
                 </div>
+                ${draft?.dirty ? draftActions(store, draft) : null}
               </section>
             `;
           })}

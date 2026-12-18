@@ -149,6 +149,7 @@ export interface PrepRecord {
 export interface AttemptRecord {
   attempt_id: string;
   prep_id: string;
+  preparation_run_id?: string | null;
   pipeline_id: string;
   target: string;
   node_id: string;
