@@ -6,6 +6,10 @@ Recipes, prompts, palettes, and parameters live in Git. Deterministic local node
 
 See [DESIGN.md](DESIGN.md) for the full architecture and anti-shortcut invariants.
 
+## AI skill
+
+This repository ships an introductory agent skill at [.agents/skills/artflow/SKILL.md](.agents/skills/artflow/SKILL.md) covering the side-by-side AI + live UI workflow and guided pipeline setup (auto-discovered by T3 Code, Antigravity, Codex, and compatible tools).
+
 ## Quick start
 
 ```bash
