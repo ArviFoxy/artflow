@@ -377,7 +377,7 @@ impl ProviderNode for OpenAiImageNode {
   fn descriptor(&self) -> NodeDescriptor {
     NodeDescriptor {
       type_id: OPENAI_IMAGE_NODE_TYPE.into(),
-      title: "OpenAI Image Generation (Paid)".into(),
+      title: "OpenAI Image Generation".into(),
       category: "Provider".into(),
       execution_class: ExecutionClass::Provider,
       inputs: vec![

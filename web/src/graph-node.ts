@@ -10,7 +10,11 @@ import type {
   SocketSpec,
 } from './types';
 import { isNodeEditable, type NodeDraftState, type NodeDraftStore } from './drafts';
-import { getNodeUi, nodeSize, type NodeCardContext } from './node-ui';
+import {
+  fileLabel, getNodeUi, modelLabel, modelRowHeight, nodeKind, nodeProvider, nodeSize,
+  type NodeCardContext,
+} from './node-ui';
+import { nodeIcon } from './node-icons';
 import './source-editor';
 
 export { nodeSize };
@@ -198,6 +202,8 @@ export class GraphNode extends NodePart {
 
   render() {
     const { node, rect, status, draft } = this;
+    const kind = nodeKind(node);
+    const provider = kind === 'provider' ? nodeProvider(node) : undefined;
     const isDirty = !this.historical && !!draft?.dirty;
     const classes = classMap({
       selected: this.selected,
@@ -212,14 +218,20 @@ export class GraphNode extends NodePart {
       title=${this.stale ? 'Last rendered image. Inputs have changed.' : nothing}
       class="node-card ${classes}"
       data-node=${node.id}
+      data-kind=${kind}
+      data-provider=${provider ?? nothing}
       data-group=${node.group ?? nothing}
       style="left:${rect.x}px; top:${rect.y}px; width:${rect.w}px; height:${rect.h}px;"
       @click=${this.activate}
     >
       <div class="node-head cat-${node.category.toLowerCase()}">
         <button class="node-activate" aria-label=${node.title} aria-pressed=${this.selected}>
+          ${nodeIcon(node)}
           <span class="node-title" title=${node.title}>${node.title}</span>
         </button>
+        ${kind === 'loader' ? html`<span class="kind-label"
+          title=${node.display_file ?? String(node.params.file ?? '')}>${fileLabel(node)}</span>` : nothing}
+        ${provider ? html`<span class="kind-label">AI</span>` : nothing}
         ${isDirty ? html`<span class="draft-badge ${draft.error ? 'invalid' : ''}"
           title=${draft.error || draft.message || 'Unsaved draft'}>
           ${draft.disk ? 'Conflict' : draft.error ? 'Invalid' : 'Draft'}
@@ -231,9 +243,9 @@ export class GraphNode extends NodePart {
       </div>
       <node-sockets .inputs=${node.inputs} .outputs=${node.outputs}></node-sockets>
       ${this.renderBody()}
-      ${node.execution_class === 'provider'
-        ? html`<div class="model-name">${node.params.model}</div>`
-        : nothing}
+      ${provider ? html`<div class="model-row" style="height:${modelRowHeight}px">
+        <code class="model-name">${modelLabel(provider, node.params.model)}</code>
+      </div>` : nothing}
       ${this.imageUrl
         ? html`<node-image
             .url=${this.imageUrl}

@@ -77,6 +77,19 @@ const LONG_YAML = Array.from({ length: 12 }, (_, i) => `param_${i + 1}: ${(i + 1
 export const CARD_FIXTURES: CardFixture[] = [
   // --- Sheet 1: cards-text ---
   {
+    id: 'text-inline',
+    sheet: 'cards-text',
+    label: 'Literal prompt',
+    node: makeNode({
+      id: 'literal',
+      title: 'Inline Prompt',
+      uses: 'text.value@1',
+      outputs: [{ name: 'text', value_type: 'text', optional: false }],
+      params: { text: 'Add rim lighting.' },
+    }),
+    source: { file: 'pipeline.yml', revision: 'rev-0', text: false, value: { text: 'Add rim lighting.' } },
+  },
+  {
     id: 'text-empty-editable',
     sheet: 'cards-text',
     label: 'Empty editable text loader',
@@ -419,7 +432,7 @@ export const CARD_FIXTURES: CardFixture[] = [
     label: 'Provider succeeded',
     node: makeNode({
       id: 'paint_ok',
-      title: 'Paint Badge (Paid)',
+      title: 'Paint Badge',
       category: 'Provider',
       execution_class: 'provider',
       uses: 'google.generate_image@1',
@@ -439,7 +452,7 @@ export const CARD_FIXTURES: CardFixture[] = [
     label: 'Stale provider render',
     node: makeNode({
       id: 'paint_stale',
-      title: 'Paint Badge (Stale)',
+      title: 'Paint Badge',
       category: 'Provider',
       execution_class: 'provider',
       uses: 'google.generate_image@1',
@@ -466,7 +479,7 @@ export const CARD_FIXTURES: CardFixture[] = [
       uses: 'openai.generate_image@1',
       inputs: [{ name: 'prompt', value_type: 'text', optional: false }],
       outputs: [{ name: 'rgba', value_type: 'image', optional: false }],
-      params: { model: 'mock-oai' },
+      params: { model: 'gpt-image-2.6-sunburst' },
     }),
     imageUrl: SAMPLE_BADGE_A,
     status: 'running',
@@ -491,13 +504,13 @@ export const CARD_FIXTURES: CardFixture[] = [
     label: 'Blocked status dot',
     node: makeNode({
       id: 'paint_blocked',
-      title: 'Blocked Paid Node',
+      title: 'Custom Generator',
       category: 'Provider',
       execution_class: 'provider',
-      uses: 'google.generate_image@1',
+      uses: 'studio.render@1',
       inputs: [{ name: 'prompt', value_type: 'text', optional: false }],
       outputs: [{ name: 'rgba', value_type: 'image', optional: false }],
-      params: { model: 'mock-429' },
+      params: { model: 'illustration-high-resolution-preview' },
     }),
     status: 'blocked',
   },

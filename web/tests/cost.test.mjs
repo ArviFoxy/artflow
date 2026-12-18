@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatUsd, formatUsageSummary, summarizeAttemptsSpend } from '../src/cost.ts';
+import { attemptCost, formatUsd, formatUsageSummary, summarizeAttemptsSpend } from '../src/cost.ts';
 
 test('formatUsd adapts precision cleanly across cents and dollars', () => {
   assert.equal(formatUsd(0), '$0.00');
@@ -53,10 +53,19 @@ test('summarizeAttemptsSpend separates priced, unpriced, and maybe-billed attemp
       cost_estimate: null,
     },
   ]);
-  assert.equal(s.totalCalls, 3);
-  assert.equal(s.last24hCalls, 2);
-  assert.ok(Math.abs(s.last24hUsd - 0.135) < 1e-6);
-  assert.ok(Math.abs(s.totalUsd - 0.167) < 1e-6);
-  assert.equal(s.unknownCostCalls, 1);
-  assert.equal(s.maybeBilledCalls, 1);
+  assert.equal(s.total_calls, 3);
+  assert.equal(s.last_24h_calls, 2);
+  assert.ok(Math.abs(s.last_24h_usd - 0.135) < 1e-6);
+  assert.ok(Math.abs(s.total_usd - 0.167) < 1e-6);
+  assert.equal(s.unknown_cost_calls, 1);
+  assert.equal(s.maybe_billed_calls, 1);
+});
+
+test('uncertain costs never become confirmed spend or free calls', () => {
+  const preflight_cost_estimate = { estimated_usd: 0.035 };
+  assert.equal(attemptCost({ outcome: 'unknown', preflight_cost_estimate }), 'Maybe billed (~$0.035)');
+  assert.equal(attemptCost({ outcome: 'dispatched' }), 'Maybe billed');
+  assert.equal(attemptCost({ outcome: 'succeeded', preflight_cost_estimate }), 'Unpriced');
+  assert.equal(attemptCost({ outcome: 'rejected', preflight_cost_estimate }), '');
+  assert.equal(formatUsd(0.000001), '<$0.0001');
 });

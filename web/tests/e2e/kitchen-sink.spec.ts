@@ -61,6 +61,8 @@ test('desktop and split-screen layout, hidden toggle, pan/zoom, and deselect', a
   await expect(page.locator('.sidebar')).toBeVisible();
   await page.setViewportSize({ width: 960, height: 720 });
   await expect(page.locator('.sidebar .preview-box img')).toBeVisible();
+  await expect(page.locator('.run-controls')).toContainText('Runs locally');
+  await expect(page.locator('.estimate')).toHaveCount(0);
   await saveSheet(page, 'e2e-kitchen-sink-split', false);
 
   await page.keyboard.press('Escape');
@@ -152,9 +154,9 @@ test('draft badges stay within dense cards and list invalid edits without moving
   await assertUiInvariants(page, { checkGroups: true, checkOverlaps: true });
   await page.locator('[data-node="sheet"] .node-activate').click();
   await expect(page.locator('.run-node')).toBeDisabled();
-  await expect(page.locator('.billing button')).toHaveCount(2);
-  await expect(page.locator('.billing')).toContainText('Alpha color');
-  await page.locator('.billing').getByText('Beta color').click();
+  await expect(page.locator('.run-blocker button')).toHaveCount(2);
+  await expect(page.locator('.run-blocker')).toContainText('Alpha color');
+  await page.locator('.run-blocker').getByRole('button', { name: 'Beta color' }).click();
   await expect(page.locator('.hex-field')).toHaveValue('#z');
   await page.getByLabel('Close panel').click();
   await page.getByRole('button', { name: '2 unsaved drafts' }).click();
@@ -185,6 +187,7 @@ test('historical cards isolate live values and recover from an unavailable snaps
   await expect(page.locator('.draft-badge')).toHaveCount(3);
   await page.getByRole('button', { name: 'History' }).click();
   await page.route('**/api/v1/runs/*', route => route.fulfill({ body: 'invalid' }), { times: 1 });
+  await expect(page.locator('.spend-summary')).toHaveCount(0);
   await page.locator('.run-summary').first().click();
   await expect(page.locator('.historical')).toContainText('Could not load');
   await page.getByRole('button', { name: 'Retry' }).click();

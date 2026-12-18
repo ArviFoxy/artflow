@@ -13,6 +13,17 @@ test.describe('Isolated node card gallery & invariants', () => {
         // Wait for async source drafts to hydrate inline textareas.
         await expect(page.locator('[data-fixture="text-empty-editable"] textarea')).toBeVisible();
         await expect(page.locator('[data-fixture="yaml-wrapping-lines"] textarea')).toBeVisible();
+        await expect(page.locator('[data-node="literal"]')).toHaveAttribute('data-kind', 'inline');
+        await expect(page.locator('[data-node="fmt_full"]')).toHaveAttribute('data-kind', 'transform');
+        await expect(page.locator('[data-node="extra_empty"] .kind-label')).toHaveText('TXT');
+        await expect(page.locator('[data-fixture="yaml-wrapping-lines"] .kind-label')).toHaveText('YAML');
+      }
+      if (sheet === 'cards-status') {
+        for (const provider of ['google', 'openai', 'studio']) {
+          const card = page.locator(`[data-provider="${provider}"]`).first();
+          await expect(card.locator('.kind-icon')).toHaveAccessibleName(/AI generator/);
+          await expect(card.locator('.model-name')).toBeVisible();
+        }
       }
       await assertUiInvariants(page, { checkClipping: true });
       await saveSheet(page, sheet);

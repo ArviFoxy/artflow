@@ -118,6 +118,10 @@ export async function assertUiInvariants(page: Page, opts: InvariantOptions = {}
         // 1. Descendant bounding-box overflow check including active draft indicators.
         for (const el of card.querySelectorAll<HTMLElement>('*')) {
           if (el.classList.contains('sock-dot')) continue;
+          if (el.matches('.model-row, .model-name, .kind-label, .node-title') &&
+              (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1)) {
+            problems.push(`Card "${id}" clips ${el.className}`);
+          }
           const cr = el.getBoundingClientRect();
           if (cr.width === 0 && cr.height === 0) continue;
           const overTop = (r.top - cr.top) / scale;

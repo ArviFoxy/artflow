@@ -9,9 +9,9 @@ test('offline paid viewer disables paid execution without secrets', async ({ pag
     await page.goto(srv.url);
     await page.locator('[data-node="study"]').click();
     await expect(page.getByText('Run node')).toBeDisabled();
-    await expect(page.locator('.billing')).toContainText('Google Paint');
-    await page.getByText('Open upstream provider').click();
-    await expect(page.locator('.sidebar .billing')).toContainText('--secret google=');
+    await expect(page.locator('.run-blocker')).toContainText('Google Paint');
+    await page.locator('.run-blocker').getByRole('button', { name: 'Google Paint' }).click();
+    await expect(page.locator('.sidebar .run-blocker')).toContainText('--secret google=');
     await expect(
       page.getByRole('button', { name: 'Generate', exact: true })
     ).toBeDisabled();
@@ -52,8 +52,9 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     const paintOk = page.locator('[data-node="paint_ok"]');
     await paintOk.click();
     const runBtn = page.locator('.run-node');
-    await expect(runBtn).toHaveText('Generate · 1 paid request');
-    await expect(page.locator('.cost-hint')).toContainText('Pricing unavailable for mock-ok');
+    await expect(runBtn).toHaveText('Generate');
+    await expect(page.locator('.generation img')).toHaveAttribute('src', '/providers/gemini.svg');
+    await expect(page.locator('.estimate')).toHaveText('Cost estimate unavailable');
     await expect(runBtn).toBeEnabled();
     let refreshes = 0;
     page.on('request', r => {
@@ -62,8 +63,12 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     await runBtn.click();
     await expect(paintOk.locator('img.node-thumb')).toBeVisible({ timeout: 10_000 });
 
-    await expect(runBtn).toHaveText('Generate again · 1 paid request');
+    await expect(runBtn).toHaveText('Generate again');
     await expect(page.locator('.sidebar [role="status"]')).toContainText('$0.136');
+    await page.getByText('Metadata', { exact: true }).click();
+    await expect(page.locator('.token-usage tbody tr')).toHaveCount(3);
+    await expect(page.locator('.token-usage tfoot td')).toHaveText(['1,730', '$0.136']);
+    await page.getByText('Metadata', { exact: true }).click();
     expect(refreshes).toBe(1);
     let attempts = await getAttempts();
     expect(attempts.filter((a) => a.node_id === 'paint_ok')).toHaveLength(1);
@@ -75,6 +80,7 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     await expect(page.locator('[data-node="study"] img.node-thumb')).toBeVisible({
       timeout: 10_000,
     });
+    await expect(page.locator('.run-result')).toHaveText('Run complete');
     attempts = await getAttempts();
     expect(attempts.filter((a) => a.node_id === 'paint_ok')).toHaveLength(1);
 
@@ -102,7 +108,9 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
 
     // 4. OpenAI text-only generation (JSON, priced model) and image-attached edit (multipart, unpriced model).
     await page.locator('[data-node="paint_oai_gen"]').click();
-    await expect(page.locator('.cost-hint')).toContainText('Est. ~$0.032 / request');
+    await expect(page.locator('.generation img')).toHaveAttribute('src', '/providers/chatgpt.svg');
+    await expect(page.locator('.generation-model')).toHaveText('gpt-image-2.6-sunburst');
+    await expect(page.locator('.estimate strong')).toHaveText('$0.032');
     await runBtn.click();
     await expect(page.locator('[data-node="paint_oai_gen"] img.node-thumb')).toBeVisible({
       timeout: 10_000,
@@ -155,26 +163,148 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     expect(byNode('paint_drop')[0].outcome).toBe('unknown');
 
     await expect(page.getByRole('alert')).toContainText('provider may have billed');
-    await expect(runBtn).toHaveText('Send another paid request');
-    await page.getByRole('button', { name: 'View attempt' }).click();
-    await expect(page.locator('.spend-summary')).toContainText('Est. spend:');
+    await expect(runBtn).toHaveText('Send another request');
+    await page.getByRole('button', { name: 'View in history' }).click();
+    await expect(page.locator('.spend-totals strong')).toHaveText(['$0.303', '$0.303', '4']);
     await expect(page.locator('.spend-summary')).toContainText('1 maybe billed');
     await expect(page.locator('.spend-summary')).toContainText('1 unpriced');
     await expect(page.locator('.attempt.active')).toContainText('unknown');
     await expect(page.locator('.attempt.active')).toContainText('Maybe billed');
     await expect(page.locator('.attempt.active')).toBeFocused();
     await expect(page.locator('.attempt', { hasText: 'OpenAI Generate' })).toContainText('~$0.032');
-    await expect(page.locator('.attempt', { hasText: 'OpenAI Edit' })).toContainText('Cost unknown');
+    await expect(page.locator('.attempt', { hasText: 'OpenAI Edit' })).toContainText('Unpriced');
+    await expect(page.locator('.attempt', { hasText: 'Google 429' })).toContainText('[REDACTED]');
+    await expect(page.locator('.attempt', { hasText: 'Google Bad PNG' }).locator('.run-summary > img')).toHaveCount(0);
+    await assertUiInvariants(page, { checkOverlaps: true, checkGroups: true });
     await saveSheet(page, 'e2e-paid-attempts-costs', false);
-    await page.getByRole('button', { name: 'Runs', exact: true }).click();
+    await expect(page.locator('.run-item:not(.attempt)')).toHaveCount(1);
+    await expect(page.locator('.attempt')).toHaveCount(attempts.length);
     await expect(page.getByLabel('History filter')).toHaveValue('current');
     await expect(page.locator('.run-summary')).toHaveCount(attempts.length + 1);
     await expect(page.getByText('View preparation')).toHaveCount(attempts.length);
     await expect(page.locator('.run-item.active .provenance code')).toHaveText(/^[a-f0-9]{7}$/);
     await expect(page.locator('.run-item.active .provenance')).toContainText('Live');
-    await page.keyboard.press('Escape');
+    await page.locator('.attempt.active').getByText('View preparation').click();
+    await expect(page.locator('.attempt.active')).toContainText('Viewing preparation');
+    await page.getByText('Back to live').click();
+    await expect(page.locator('.node-card')).toHaveCount(10);
     await assertUiInvariants(page, { checkOverlaps: true, checkGroups: true, checkClipping: true });
     await saveSheet(page, 'e2e-paid-workflow', false);
+    errors.assertNoErrors();
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('one dispatch shows elapsed time and its mobile history link selects the exact attempt', async ({ page }) => {
+  const srv = await startFixtureServer({
+    fixture: 'paid-workflow', server: 'ui_test_server', extraArgs: ['--arm-mock-secrets'],
+  });
+  let release!: () => void;
+  const holdDispatch = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const errors = attachErrorCollector(page);
+    let dispatches = 0;
+    await page.route('**/api/v1/run', async route => {
+      if (route.request().postDataJSON().prep_id) {
+        dispatches++;
+        await holdDispatch;
+      }
+      await route.continue();
+    });
+    await page.goto(srv.url);
+    await page.locator('[data-node="paint_oai_gen"]').click();
+    const action = page.locator('.run-node');
+    await action.click();
+    await expect(action).toBeDisabled();
+    await expect(action).toHaveText(/Generating… [1-9]\d*s/);
+    release();
+    await expect(action).toHaveText('Generate again');
+    expect(dispatches).toBe(1);
+    const archive = await (await page.request.get(`${srv.url}/api/v1/attempts`)).json();
+    const id = archive.attempts[0].attempt_id;
+    await page.getByTitle('Fit graph').click();
+    await page.locator('[data-node="study"]').click();
+    await expect(page.locator('.run-blocker')).toHaveText(/Google Paint/);
+    await page.locator('.run-blocker button').click();
+    await action.click();
+    await expect(action).toHaveText('Generate again');
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${srv.url}/attempts/${id}`);
+    const focused = page.locator('.attempt.active');
+    await expect(focused).toBeFocused();
+    await expect(focused).toHaveAttribute('data-attempt', id);
+    await expect(focused).toBeInViewport({ ratio: 1 });
+    await expect(focused.locator('.kind-icon')).toHaveAccessibleName('OpenAI ChatGPT AI generator');
+    await expect(page.locator('.spend-exclusions')).toHaveCount(0);
+    await expect(page.locator('.attempt')).toHaveCount(2);
+    await expect(page.locator('.run-item').first()).toContainText('Google Paint');
+    expect(await page.locator('.panel-body').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await focused.locator('.run-summary').click();
+    await expect(page.locator('.run-item.active')).toContainText('Viewing');
+    await page.getByLabel('Close panel').click();
+    await page.locator('[data-node="paint_oai_gen"] .node-activate').click();
+    await page.getByText('Metadata', { exact: true }).click();
+    await expect(page.locator('.token-usage tfoot')).toContainText('$0.032');
+    await expect(page.locator('.run-node')).toHaveCount(0);
+    errors.assertNoErrors();
+  } finally {
+    release();
+    await srv.stop();
+  }
+});
+
+test('History scopes spend and keeps a dispatched attempt visible without a finished run', async ({ page }) => {
+  const srv = await startFixtureServer({
+    fixture: 'paid-workflow', server: 'ui_test_server', extraArgs: ['--arm-mock-secrets'],
+  });
+  try {
+    const errors = attachErrorCollector(page);
+    await page.goto(srv.url);
+    await page.locator('[data-node="paint_oai_gen"]').click();
+    await page.locator('.run-node').click();
+    await expect(page.locator('.run-result')).toContainText('Generation complete');
+
+    // Exercise an interrupted dispatch and a second pipeline without sending more requests.
+    const { attempts: [image], spend_summary } = await (await page.request.get(`${srv.url}/api/v1/attempts`)).json();
+    const interrupted = {
+      attempt_id: 'interrupted', pipeline_id: image.pipeline_id, node_id: image.node_id,
+      run_id: 'unfinished', provider: image.provider, model: image.model, outcome: 'dispatched',
+      dispatched_at: new Date(Date.parse(image.dispatched_at) + 1000).toISOString(),
+      preflight_cost_estimate: image.preflight_cost_estimate,
+    };
+    const other = {
+      ...image, pipeline_id: 'other', attempt_id: 'other-image', run_id: 'other-run',
+      preparation_run_id: null, cost_estimate: null,
+    };
+    await page.route('**/api/v1/attempts', route => route.fulfill({ json: {
+      attempts: [interrupted, image, other],
+      spend_summary: { ...spend_summary, total_calls: 2, unknown_cost_calls: 1, maybe_billed_calls: 1 },
+    } }));
+    await page.route('**/api/v1/project', async route => {
+      const response = await route.fetch();
+      const project = await response.json();
+      project.lockfiles[image.pipeline_id] = { pins: { output: { attempt_id: image.attempt_id } } };
+      await route.fulfill({ response, json: project });
+    });
+    await page.reload();
+    await page.locator('[data-node="paint_oai_gen"]').click();
+    await expect(page.locator('.run-node')).toBeDisabled();
+    await page.getByRole('button', { name: 'View in history' }).click();
+    const active = page.locator('.attempt.active');
+    await expect(active).toBeFocused();
+    await expect(active).toHaveAttribute('data-attempt', 'interrupted');
+    await expect(active).toContainText('Maybe billed');
+    await expect(active.locator('button.run-summary')).toHaveCount(0);
+    await expect(page.locator('.attempt')).toHaveCount(2);
+    await expect(page.locator('.pinned_replay')).toHaveText('Pinned');
+    await expect(page.locator('.spend-totals strong')).toHaveText(['$0.032', '$0.032', '1']);
+    await expect(page.locator('.spend-summary')).not.toContainText('unpriced');
+    await page.getByLabel('History filter').selectOption('all');
+    await expect(page.locator('.attempt')).toHaveCount(3);
+    await expect(page.locator('.spend-totals strong')).toHaveText(['$0.032', '$0.032', '2']);
+    await expect(page.locator('.spend-summary')).toContainText('1 unpriced');
     errors.assertNoErrors();
   } finally {
     await srv.stop();

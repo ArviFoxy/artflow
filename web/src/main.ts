@@ -1,5 +1,7 @@
 import { backgrounds, panImage, showDimensions } from './image-comparison';
-import { formatUsageSummary, formatUsd } from './cost';
+import { attemptCost } from './cost';
+import { generationIdentity, generationUsage } from './generation';
+import { recordedAttempt } from './history';
 import './run-history';
 import { draftActions } from './draft-actions';
 import './source-editor';
@@ -35,6 +37,7 @@ import type {
   ResolvedNode,
   ResolvedPipeline,
   RunRecord,
+  SpendSummary,
   StoreEvent,
 } from './types';
 
@@ -76,6 +79,7 @@ export class ArtflowApp extends LitElement {
   @state() private selectedPipeline = '';
   @state() private runs: RunRecord[] = [];
   @state() private attempts: AttemptRecord[] = [];
+  @state() private spend?: SpendSummary;
   @state() private snapshot: Record<string, ContentPreview> | null = null;
   @state() private activeRunId: string | null = null;
   @state() private selectedNodeId: string | null = null;
@@ -104,7 +108,8 @@ export class ArtflowApp extends LitElement {
   @state() private versionContent?: ContentPreview;
   @state() private versionError = '';
   @state() private pendingRun: RunTarget | null = null;
-  @state() private runMessage = '';
+  @state() private runFeedback?: { error?: string };
+  @state() private dispatching = false;
   @state() private syncError = '';
   @state() private attemptId = '';
   @state() private snapshotError = '';
@@ -236,6 +241,7 @@ export class ArtflowApp extends LitElement {
       if (id !== this.refreshId) return;
       this.runs = runs.runs;
       this.attempts = attempts.attempts;
+      this.spend = attempts.spend_summary;
       this.syncError = '';
       this.project = project;
       if (!this.snapshot) {
@@ -257,6 +263,14 @@ export class ArtflowApp extends LitElement {
     }
 
     const path = window.location.pathname;
+    const attemptMatch = path.match(/^\/attempts\/([^/]+)/);
+    if (attemptMatch && !this.attemptId) {
+      const attempt = this.attempts.find(a => a.attempt_id === attemptMatch[1]);
+      if (attempt) {
+        if (this.project?.pipelines[attempt.pipeline_id]) this.selectedPipeline = attempt.pipeline_id;
+        this.showHistory(attempt.attempt_id);
+      }
+    }
     const runMatch = path.match(/^\/runs\/([^/]+)/);
     if (runMatch && !this.activeRunId) {
       const found = this.runs.find((r) => r.run_id.startsWith(runMatch[1]));
@@ -417,7 +431,7 @@ export class ArtflowApp extends LitElement {
     this.sidebarTab = 'inspector';
     this.viewport.select();
     this.activeRunId = null;
-    this.runMessage = '';
+    this.runFeedback = undefined;
     this.versionId = '';
     this.layout = null;
     window.history.replaceState({}, '', '/');
@@ -430,6 +444,7 @@ export class ArtflowApp extends LitElement {
     this.layout = null;
     this.viewport.select();
     this.activeRunId = run.run_id;
+    this.attemptId = '';
     this.selectedPipeline = run.pipeline_id;
     this.selectedNodeId = null;
     this.versionId = '';
@@ -604,8 +619,10 @@ export class ArtflowApp extends LitElement {
     const paid = node.execution_class === 'provider';
     const prompt = this.promptFor(node);
     if (paid && (!this.secretAvailable(node) || prompt === undefined)) return;
-    let completedAttempt: AttemptRecord | undefined;
+    if (paid && this.lastAttempt(node)?.outcome === 'dispatched') return;
+    this.dispatching = false;
     const send: SendRun = async (command) => {
+      if (command.prep_id) this.dispatching = true;
       const res = await fetch('/api/v1/run', {
         method: 'POST',
         headers: {
@@ -619,7 +636,6 @@ export class ArtflowApp extends LitElement {
         ? await res.json()
         : { error: await res.text() };
       if (!res.ok) throw Error(data.error ?? 'Could not run this node');
-      if (data.attempt) completedAttempt = data.attempt;
       return data;
     };
     const selected = () =>
@@ -629,7 +645,7 @@ export class ArtflowApp extends LitElement {
     this.elapsed = 0;
     this.started.set('pending', Date.now());
     this.pendingRun = target;
-    this.runMessage = '';
+    this.runFeedback = undefined;
     try {
       const run = await submitRun(
         send,
@@ -637,17 +653,11 @@ export class ArtflowApp extends LitElement {
         paid ? { model: String(node.params.model ?? ''), prompt: prompt! } : undefined
       );
       if (selected()) {
-        if (run.status === 'succeeded') {
-          const est = completedAttempt?.cost_estimate;
-          this.runMessage = est
-            ? `Run complete · est. ${formatUsd(est.estimated_usd)}`
-            : 'Run complete';
-        } else {
-          this.runMessage = run.nodes[node.id]?.error ?? run.status;
-        }
+        this.runFeedback = run.status === 'succeeded'
+          ? {} : { error: run.nodes[node.id]?.error ?? run.status };
       }
     } catch (error) {
-      if (selected()) this.runMessage = String(error);
+      if (selected()) this.runFeedback = { error: String(error) };
     } finally {
       this.submitting = false;
       this.diskChanged();
@@ -658,59 +668,66 @@ export class ArtflowApp extends LitElement {
     return this.attempts.find(a => a.pipeline_id === this.selectedPipeline && a.node_id === node.id);
   }
 
-  private renderRun(pipe: ResolvedPipeline, node: ResolvedNode) {
+  private renderRun(pipe: ResolvedPipeline, node: ResolvedNode, attempt?: AttemptRecord) {
     if (this.snapshot) return nothing;
     const { dirty, missing } = this.lineage(pipe, node.id);
     const paid = node.execution_class === 'provider';
     const hasSecret = this.secretAvailable(node);
     const running = [...this.runningNodes.values()].some(target => sameNode(target, pipe.id, node.id));
-    const waiting = sameNode(this.pendingRun, this.selectedPipeline, node.id);
-    const attempt = paid ? this.lastAttempt(node) : undefined;
-    const preflightCost = paid
-      ? this.project?.node_cost_estimates?.[pipe.id]?.[node.id]
-      : undefined;
-    const modelName = String(node.params.model ?? '');
+    const waiting = sameNode(this.pendingRun, pipe.id, node.id);
+    const busy = waiting || running;
     const unknown = attempt?.outcome === 'unknown';
     const pending = attempt?.outcome === 'dispatched';
-    const prior = !!this.previews[node.id];
     const noPrompt = paid && this.promptFor(node) === undefined;
     const disabled = !!this.syncError || dirty.length > 0 || missing.length > 0 || pending ||
       !!this.pendingRun || running || !hasSecret || noPrompt;
-    const label = !paid ? 'Run node' : unknown ? 'Send another paid request'
-      : !hasSecret ? 'Generate' : `Generate${prior ? ' again' : ''} · 1 paid request`;
-    const costHint = !paid
-      ? ''
-      : preflightCost
-        ? `Est. ~${formatUsd(preflightCost.estimated_usd)} / request · ${preflightCost.matched_model}`
-        : modelName
-          ? `Pricing unavailable for ${modelName}`
-          : '';
-    return html`
-      ${unknown || pending ? html`<div class="paid-warning" role="alert">
-        <strong>${unknown ? 'Request outcome unknown' : 'Request dispatched'}</strong>
+    const action = !paid ? 'Run node' : unknown ? 'Send another request'
+      : this.previews[node.id] ? 'Generate again' : 'Generate';
+    const progress = !paid ? 'Running' : waiting && !this.dispatching ? 'Preparing' : 'Generating';
+    const success = attempt?.outcome === 'succeeded';
+    const showResult = !busy && !unknown && !pending && (this.runFeedback || success);
+    const blocker = (id: string) => html`<button class="link" @click=${() => this.jump(pipe.id, id)}>
+      ${pipe.nodes[id].title}<span aria-hidden="true">↗</span>
+    </button>`;
+    return html`<div class="run-action ${paid ? 'ai-action' : 'local-action'}">
+      ${paid ? generationIdentity(node, this.project?.node_cost_estimates?.[pipe.id]?.[node.id]) : nothing}
+      ${!busy && (unknown || pending) ? html`<div class="paid-warning" role="alert">
+        <strong>${unknown ? 'Request outcome unknown' : 'Awaiting confirmation'}</strong>
         <p>The provider may have billed this request. ${unknown
-          ? 'Sending another request may incur a second charge.' : 'Waiting for a confirmed outcome.'}</p>
-        <button @click=${() => this.showHistory(attempt.attempt_id)}>View attempt</button>
+          ? 'Sending another could incur a second charge.' : 'Wait for confirmation before sending another.'}</p>
+        <button class="link" @click=${() => this.showHistory(attempt.attempt_id)}>View in history</button>
       </div>` : nothing}
-      ${dirty.length ? html`<div class="billing">Save or discard changes to
-        ${dirty.map(id => html`<button class="link" @click=${() => this.jump(pipe.id, id)}>${pipe.nodes[id].title}</button>`)}
+      ${dirty.length ? html`<div class="run-blocker">Save or discard unsaved changes
+        <div>${dirty.map(blocker)}</div>
       </div>` : nothing}
-      ${missing.map(id => html`<div class="billing">${pipe.nodes[id].title} needs a paid result.
-        <button class="link" @click=${() => this.jump(pipe.id, id)}>Open upstream provider</button>
-      </div>`)}
-      ${!hasSecret ? html`<p class="billing">Launch with <code>--secret ${node.secret_name ?? 'provider'}=&lt;file&gt;</code></p>`
-        : noPrompt ? html`<p class="billing">Prompt unavailable. Check the connected text node.</p>` : nothing}
-      <button class="primary run-node" ?disabled=${disabled} @click=${() => this.executeNode(node)}>
-        ${label}
-      </button>
-      ${!paid ? html`<p class="run-hint">Refreshes stale or missing inputs.</p>`
-        : html`<p class="run-hint cost-hint">
-            ${costHint}${prior ? `${costHint ? ' · ' : ''}Previous samples stay in History.` : ''}
-          </p>`}
-      ${!unknown && (running || waiting || this.runMessage)
-        ? html`<p role="status">${running ? 'Running…' : waiting ? 'Preparing…' : this.runMessage}</p>`
-        : nothing}
-    `;
+      ${missing.length ? html`<div class="run-blocker">Generate the missing input first
+        <div>${missing.map(blocker)}</div>
+      </div>` : nothing}
+      ${!hasSecret ? html`<div class="run-blocker">
+        <strong>API key required</strong>
+        <div>Start the viewer with <code>--secret ${node.secret_name ?? 'provider'}=&lt;file&gt;</code></div>
+      </div>` : noPrompt ? html`<div class="run-blocker">Prompt unavailable. Check the connected text node.</div>` : nothing}
+      <div class="run-controls">
+        ${paid ? html`<span>Billable request</span>` : html`<span>Runs locally</span>`}
+        <button class="primary run-node ${unknown ? 'resend' : ''}" ?disabled=${disabled}
+          aria-describedby=${paid ? 'generation-info' : nothing}
+          @click=${() => this.executeNode(node)}>
+          ${busy ? html`<span class="running-dot"></span>` : paid ? html`
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M10 3Q11.5 12 20 13Q11.5 14 10 23Q8.5 14 0 13Q8.5 12 10 3M19 0Q20 4 24 5Q20 6 19 10Q18 6 14 5Q18 4 19 0"/>
+            </svg>` : html`<svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+              <path d="M3 2Q3 1 4 1.5L14 7.5Q15 8 14 8.5L4 14.5Q3 15 3 14Z"/>
+            </svg>`}
+          ${busy ? `${progress}… ${this.elapsed}s` : action}
+        </button>
+      </div>
+      ${showResult ? html`<div role="status" class="run-result ${this.runFeedback?.error ? 'error' : ''}">
+        ${this.runFeedback?.error || (success ? html`
+          <span>${this.runFeedback ? 'Generation complete' : 'Last generation'}</span>
+          <strong>${attemptCost(attempt)}</strong>`
+          : 'Run complete')}
+      </div>` : nothing}
+    </div>`;
   }
 
   private transferMobileFocusIfCanvasHidden() {
@@ -730,9 +747,10 @@ export class ArtflowApp extends LitElement {
     if (id) {
       this.returnFocus = this.querySelector<HTMLElement>(`[data-node="${CSS.escape(id)}"] .node-activate`) ?? undefined;
     }
+    if (window.location.pathname.startsWith('/attempts/')) window.history.replaceState({}, '', '/');
     this.selectedNodeId = id;
     this.sidebarTab = 'inspector';
-    this.runMessage = '';
+    this.runFeedback = undefined;
     this.previewScale = 'fit';
     this.versionId = '';
     void this.updateComplete.then(() => {
@@ -982,6 +1000,8 @@ export class ArtflowApp extends LitElement {
     const node = this.selectedNodeId ? pipe.nodes[this.selectedNodeId] : null;
     if (!node) return nothing;
     const rec = run?.nodes[node.id];
+    const attempt = node.execution_class !== 'provider' ? undefined
+      : this.snapshot && run ? recordedAttempt(this.attempts, run, node.id) : this.lastAttempt(node);
     const previewUrl = this.nodePreviewUrl(node, rec);
     const stale = this.stale.has(node.id) && this.previews[node.id];
     const { cls: bgClass, style: bgStyle } = resolvePreviewBg(this.previewBg, swatches);
@@ -1058,7 +1078,7 @@ ${this.promptFor(node) ?? 'No recorded prompt'}</pre
               `
             )
           : nothing}
-        ${this.renderRun(pipe, node)}
+        ${this.renderRun(pipe, node, attempt)}
       </div>
 
       ${rec?.diagnostics.length
@@ -1079,7 +1099,7 @@ ${this.promptFor(node) ?? 'No recorded prompt'}</pre
             </div>
           `
         : nothing}
-      ${rec?.error && (this.snapshot || (!this.runMessage && this.lastAttempt(node)?.outcome !== 'unknown'))
+      ${rec?.error && (this.snapshot || (!this.runFeedback && attempt?.outcome !== 'unknown'))
         ? html`
             <div class="section" style="border-color:var(--err);">
               <h3>Error</h3>
@@ -1088,42 +1108,25 @@ ${this.promptFor(node) ?? 'No recorded prompt'}</pre
           `
         : nothing}
       ${this.renderVersions(node, rec, previewUrl, run, bgClass, bgStyle)}
-      <details class="section">
+      <details class="section metadata">
         <summary>Metadata</summary>
-        ${rec
-          ? html`<span class="status-chip ${rec.status}">${rec.status.replace('_', ' ')}</span>`
-          : nothing}
-        <p>${node.uses} ${rec ? `· ${rec.elapsed_ms} ms` : ''}</p>
-        ${(() => {
-          const att = node.execution_class === 'provider' ? this.lastAttempt(node) : undefined;
-          if (!att) return nothing;
-          const usageLine = formatUsageSummary(att.usage);
-          const costLine = att.cost_estimate
-            ? `Est. ${formatUsd(att.cost_estimate.estimated_usd)} (${att.cost_estimate.matched_model})`
-            : att.outcome === 'unknown' || att.outcome === 'dispatched'
-              ? 'Maybe billed'
-              : att.outcome === 'succeeded'
-                ? 'Cost unknown'
-                : '';
-          if (!costLine && !usageLine) return nothing;
-          return html`<p class="run-meta">${costLine}${costLine && usageLine ? ' · ' : ''}${usageLine}</p>`;
-        })()}
-        <pre class="code-block">
-${JSON.stringify(
-          {
+        <div class="record-info">
+          ${rec ? html`<span class="status-chip ${rec.status}">${rec.status.replace('_', ' ')}</span>` : nothing}
+          <code>${node.uses}</code>
+          ${rec ? html`<span>${rec.elapsed_ms} ms</span>` : nothing}
+        </div>
+        ${attempt ? generationUsage(attempt) : nothing}
+        <details class="raw-record">
+          <summary>Raw data</summary>
+          <pre class="code-block">${JSON.stringify({
             parameters: node.params,
             metrics: rec?.metrics,
             changes: rec?.change_reasons,
-            usage: node.execution_class === 'provider' ? this.lastAttempt(node)?.usage ?? undefined : undefined,
-            cost_estimate:
-              node.execution_class === 'provider'
-                ? this.lastAttempt(node)?.cost_estimate ?? undefined
-                : undefined,
-          },
-          null,
-          2
-        )}</pre
-        >
+            returned_model: attempt?.returned_model,
+            usage: attempt?.usage,
+            cost_estimate: attempt?.cost_estimate,
+          }, null, 2)}</pre>
+        </details>
       </details>
     `;
   }
@@ -1135,7 +1138,7 @@ ${JSON.stringify(
     this.sidebarTab = 'history';
     this.returnFocus = this.querySelector<HTMLElement>('.history-toggle') ?? undefined;
     void this.updateComplete.then(() => {
-      if (!attemptId) this.querySelector<HTMLElement>('.history-tabs button')?.focus();
+      if (!attemptId) this.querySelector<HTMLElement>('run-history select')?.focus();
     });
   }
 
@@ -1427,7 +1430,7 @@ ${JSON.stringify(
               ${this.sidebarTab === 'inspector'
                 ? this.renderInspector(pipe, run, swatches)
                 : html`<run-history .project=${this.project} .pipeline=${this.selectedPipeline}
-                    .runs=${this.runs} .attempts=${this.attempts} .activeId=${this.activeRunId}
+                    .runs=${this.runs} .attempts=${this.attempts} .spend=${this.spend} .activeId=${this.activeRunId}
                     .historical=${historical} .attemptId=${this.attemptId}
                     @view-run=${(e: CustomEvent<RunRecord>) => this.selectRun(e.detail)}
                   ></run-history>`}

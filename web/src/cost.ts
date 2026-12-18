@@ -2,9 +2,26 @@ import type { AttemptRecord, ProviderUsage } from './types';
 
 export function formatUsd(usd: number): string {
   if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
+  if (usd < 0.0001) return '<$0.0001';
   if (usd >= 1) return `$${usd.toFixed(2)}`;
   if (usd >= 0.01) return `$${usd.toFixed(3)}`;
   return `$${usd.toFixed(4)}`;
+}
+
+function approximateUsd(usd: number) {
+  const value = formatUsd(usd);
+  return value.startsWith('<') ? value : '~' + value;
+}
+
+export function attemptCost(attempt: AttemptRecord) {
+  if (attempt.outcome === 'succeeded') {
+    return attempt.cost_estimate ? approximateUsd(attempt.cost_estimate.estimated_usd) : 'Unpriced';
+  }
+  if (attempt.outcome === 'unknown' || attempt.outcome === 'dispatched') {
+    const estimate = attempt.preflight_cost_estimate;
+    return estimate ? `Maybe billed (${approximateUsd(estimate.estimated_usd)})` : 'Maybe billed';
+  }
+  return '';
 }
 
 export function formatUsageSummary(usage?: ProviderUsage | null): string {
@@ -56,11 +73,11 @@ export function summarizeAttemptsSpend(attempts: AttemptRecord[]) {
     }
   }
   return {
-    last24hUsd,
-    last24hCalls,
-    totalUsd,
-    totalCalls,
-    unknownCostCalls,
-    maybeBilledCalls,
+    last_24h_usd: last24hUsd,
+    last_24h_calls: last24hCalls,
+    total_usd: totalUsd,
+    total_calls: totalCalls,
+    unknown_cost_calls: unknownCostCalls,
+    maybe_billed_calls: maybeBilledCalls,
   };
 }
