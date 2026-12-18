@@ -65,7 +65,7 @@ nodes:
     uses: openai.generate_image@1
     in:
       prompt: prompt_ok.text
-    with: { model: mock-ok }
+    with: { model: gpt-image-2.6-sunburst }
   paint_oai_edit:
     title: "OpenAI Edit"
     group: openai

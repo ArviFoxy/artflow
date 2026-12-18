@@ -1,6 +1,7 @@
 import { LitElement, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { repeat } from 'lit/directives/repeat.js';
+import { formatUsageSummary, formatUsd, summarizeAttemptsSpend } from './cost';
 import type { AttemptRecord, ProjectPayload, RunRecord } from './types';
 
 @customElement('run-history')
@@ -72,19 +73,41 @@ export class RunHistory extends LitElement {
   private renderAttempt(a: AttemptRecord) {
     const pins = this.project?.lockfiles[a.pipeline_id]?.pins ?? {};
     const pinned = Object.values(pins).some(p => p.attempt_id === a.attempt_id);
+    const usageLine = formatUsageSummary(a.usage);
+    const costBadge = a.outcome === 'succeeded'
+      ? a.cost_estimate
+        ? html`<span class="cost-chip" title="Estimated from provider token usage (rates as of ${a.cost_estimate.rate_as_of})">~${formatUsd(a.cost_estimate.estimated_usd)}</span>`
+        : html`<span class="cost-chip unknown">Cost unknown</span>`
+      : a.outcome === 'unknown' || a.outcome === 'dispatched'
+        ? html`<span class="cost-chip warn">Maybe billed${a.preflight_cost_estimate ? ` (~${formatUsd(a.preflight_cost_estimate.estimated_usd)})` : ''}</span>`
+        : nothing;
     return html`<article tabindex="-1" class="run-item attempt ${a.attempt_id === this.attemptId ? 'active' : ''}">
       <div class="run-item-row">
         <strong>${this.project?.pipelines[a.pipeline_id]?.nodes[a.node_id]?.title ?? a.target}</strong>
-        ${pinned ? html`<span class="status-chip pinned_replay">Pinned</span>` : nothing}
-        <span class="status-chip ${a.outcome === 'succeeded' ? 'succeeded' : 'blocked'}">${a.outcome}</span>
+        <span class="attempt-chips">
+          ${costBadge}
+          ${pinned ? html`<span class="status-chip pinned_replay">Pinned</span>` : nothing}
+          <span class="status-chip ${a.outcome === 'succeeded' ? 'succeeded' : 'blocked'}">${a.outcome}</span>
+        </span>
       </div>
       <div class="run-meta">${this.all ? `${a.pipeline_id} · ` : ''}${new Date(a.dispatched_at).toLocaleString()}</div>
       <div class="run-meta">${a.model} · ${a.attempt_id}</div>
+      ${usageLine ? html`<div class="run-meta">${usageLine}</div>` : nothing}
       ${a.output_png_sha256 ? html`<div class="node-thumb-wrap">
         <img class="node-thumb" src="/api/v1/blobs/${a.output_png_sha256}/png" loading="lazy" alt=${a.target}>
       </div>` : nothing}
       ${a.error ? html`<p class="draft-error">${a.error}</p>` : nothing}
     </article>`;
+  }
+
+  private renderSpendSummary(attempts: AttemptRecord[]) {
+    if (!attempts.length) return nothing;
+    const s = summarizeAttemptsSpend(attempts);
+    return html`<div class="spend-summary">
+      <span>Est. spend: <strong>${formatUsd(s.last24hUsd)}</strong> (24h) · <strong>${formatUsd(s.totalUsd)}</strong> total (${s.totalCalls} ${s.totalCalls === 1 ? 'call' : 'calls'})</span>
+      ${s.maybeBilledCalls > 0 ? html`<span class="cost-chip warn">${s.maybeBilledCalls} maybe billed</span>` : nothing}
+      ${s.unknownCostCalls > 0 ? html`<span class="cost-chip unknown">${s.unknownCostCalls} unpriced</span>` : nothing}
+    </div>`;
   }
 
   render() {
@@ -112,7 +135,9 @@ export class RunHistory extends LitElement {
         <option value="all">All pipelines</option>
       </select>
       ${this.paid
-        ? attempts.length ? repeat(attempts, a => a.attempt_id, a => this.renderAttempt(a)) : html`<p>No paid dispatches archived.</p>`
+        ? attempts.length
+          ? html`${this.renderSpendSummary(attempts)}${repeat(attempts, a => a.attempt_id, a => this.renderAttempt(a))}`
+          : html`<p>No paid dispatches archived.</p>`
         : runs.length ? repeat(runs.filter(r => !grouped.has(r.run_id)), r => r.run_id,
             r => this.renderRun(r, preparations.get(r.run_id))) : html`<p>No runs recorded yet.</p>`}
     `;

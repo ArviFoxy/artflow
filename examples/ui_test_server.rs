@@ -71,8 +71,20 @@ impl Respond for GoogleOkResponder {
     let png = solid_png(48, 48, palette[(n - 1) % palette.len()]);
     let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
     ResponseTemplate::new(200).set_body_json(json!({
-      "modelVersion": "mock-ok-v1",
+      "modelVersion": "gemini-3-pro-image-preview",
       "responseId": format!("goog-mock-{n}"),
+      "usageMetadata": {
+        "promptTokenCount": 610,
+        "candidatesTokenCount": 1120,
+        "totalTokenCount": 1730,
+        "promptTokensDetails": [
+          { "modality": "TEXT", "tokenCount": 50 },
+          { "modality": "IMAGE", "tokenCount": 560 }
+        ],
+        "candidatesTokensDetails": [
+          { "modality": "IMAGE", "tokenCount": 1120 }
+        ]
+      },
       "candidates": [{
         "content": {
           "parts": [{
@@ -136,7 +148,14 @@ impl Respond for OpenAiResponder {
       .insert_header("x-request-id", format!("oai-mock-{n}"))
       .set_body_json(json!({
         "created": 1700000000 + n as i64,
-        "data": [{ "b64_json": b64 }]
+        "data": [{ "b64_json": b64 }],
+        "usage": {
+          "input_tokens": 40,
+          "input_tokens_details": { "text_tokens": 40, "image_tokens": 0 },
+          "output_tokens": 1056,
+          "output_tokens_details": { "text_tokens": 0, "image_tokens": 1056 },
+          "total_tokens": 1096
+        }
       }))
   }
 }

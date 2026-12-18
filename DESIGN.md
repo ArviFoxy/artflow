@@ -34,11 +34,11 @@ Automated agents naturally try to cut corners: patching PNGs directly, writing t
    - Every Artflow-owned output directory is declared in the project manifest (`artflow.yml`).
    - `artflow verify --locked --offline` runs inside the host test suite and pre-commit check. It rebuilds every owned target offline from declarative YAML + pinned originals and compares byte-for-byte SHA-256 against the files on disk.
    - Any hand-edited output, one-off script output, missing lockfile pin, or unexpected extra file in an owned directory fails verification immediately.
-3. **Paid generation requires an explicit Run action.**
-   - Provider API keys must **not** be exposed in the default shell environment inherited by agents.
-   - `artflow prepare` requires no key: agents can run it freely to build local inputs, freeze the exact request payload and preview thumbnails, and print the CLI confirmation command.
-   - `artflow generate` requires explicit `--allow-paid-generation --prep <id> --request <digest> --max-requests 1`, a real interactive terminal (`stdin` TTY / Windows console check, rejecting piped subprocesses), and credentials loaded from named secrets (`--secret NAME=PATH` or `ARTFLOW_HUMAN_<NAME>_KEY`).
-   - The CLI and viewer share a local limit of 30 paid attempts per project in a rolling 60-minute window, counted from durable attempt filenames.
+3. **Paid generation requires explicit credentials and guardrails.**
+   - Ambient shell keys (`OPENAI_API_KEY`, `GEMINI_API_KEY`) are never read implicitly.
+   - `artflow prepare` requires no key: callers can run it offline to build local inputs, freeze the exact request payload, and see its pre-flight estimated USD cost.
+   - `artflow generate` requires explicit `--allow-paid-generation --prep <id> --request <digest> --max-requests 1`, optional pre-flight `--max-cost-usd <usd>`, and credentials loaded via named secrets (`--secret NAME=PATH` or `ARTFLOW_SECRET_<NAME>`, with legacy `ARTFLOW_HUMAN_*` aliases). Both CLI and UI report modality token usage and estimated USD cost from centralized rates in `src/provider/pricing.rs`.
+   - The CLI and viewer share a local limit of 30 paid attempts per project in a rolling 60-minute window (plus optional pre-flight `ARTFLOW_MAX_HOURLY_USD`), counted from durable attempt records.
 4. **No invisible work or silent code hacks.**
    - Every `artflow` run—including uncommitted exploratory runs—is logged to the shared run store, streamed live to the open UI, and prints a direct run URL (`http://127.0.0.1:<port>/runs/<run-id>`).
    - Dirty runs are first-class in the UI timeline, carrying the exact diff of modified YAML/prompt inputs.
@@ -151,9 +151,9 @@ artflow history [pipeline]              list runs and paid attempts (including d
 artflow inspect <run-or-attempt>        print full provenance, inputs, metrics, and materialized file paths
 artflow view [--port <n>] [--secret NAME=PATH ...]  start loopback UI showing all runs and live SSE updates
 
-# Paid path (prepare = agent-safe; generate = human-only)
-artflow prepare <target>
-artflow generate <target> --allow-paid-generation --prep <id> --request <digest> --max-requests 1
+# Paid path (offline prepare + controllable dispatch with cost reporting)
+artflow prepare <target> [--json]
+artflow generate <target> --allow-paid-generation --prep <id> --request <digest> --max-requests 1 [--max-cost-usd <usd>] [--secret NAME=PATH] [--json]
 artflow pin <target> --attempt <id>     verify clean committed inputs match attempt, copy original, update artflow.lock
 artflow export <target> --locked        publish verified artifact to declared owned destination
 artflow verify --locked --offline       rebuild every owned target offline and verify byte-exact match on disk

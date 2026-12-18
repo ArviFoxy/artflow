@@ -2,14 +2,15 @@ use crate::error::{ArtflowError, Result};
 use crate::graph::{ExecutionClass, NodeDescriptor, ResolvedNode, SocketSpec};
 use crate::provider::{
   FrozenProviderRequest, GOOGLE_IMAGE_NODE_TYPE, MAX_PROVIDER_RESPONSE_BYTES, ProviderAdapter,
-  ProviderContext, ProviderDispatchError, ProviderNode, ProviderResponse, redact_secret,
+  ProviderContext, ProviderDispatchError, ProviderNode, ProviderResponse, ProviderUsage,
+  redact_secret,
 };
 use crate::value::{ImageData, Value, ValueType, canonical_json_bytes, sha256_hex};
 use base64::Engine as _;
 use serde_json::json;
 
 const ALLOWED_HOST: &str = "https://generativelanguage.googleapis.com";
-/// Legacy human-only environment variable kept as an alias for `ARTFLOW_HUMAN_GOOGLE_KEY`.
+/// Legacy environment variable alias for `ARTFLOW_SECRET_GOOGLE`.
 pub const HUMAN_API_KEY_ENV: &str = "ARTFLOW_HUMAN_GEMINI_API_KEY";
 
 pub fn endpoint_for_model(model: &str) -> Result<String> {
@@ -119,6 +120,81 @@ pub fn build_request_payload(req: &FrozenProviderRequest) -> serde_json::Value {
   })
 }
 
+/// Parses Gemini `usageMetadata` into modality-split `ProviderUsage`.
+pub fn parse_usage_from_json(parsed: &serde_json::Value) -> Option<ProviderUsage> {
+  let meta = parsed
+    .get("usageMetadata")
+    .or_else(|| parsed.get("usage_metadata"))?;
+  let u64_field = |k1: &str, k2: &str| {
+    meta
+      .get(k1)
+      .or_else(|| meta.get(k2))
+      .and_then(serde_json::Value::as_u64)
+  };
+  let mut usage = ProviderUsage {
+    cached_input_tokens: u64_field("cachedContentTokenCount", "cached_content_token_count"),
+    thoughts_tokens: u64_field("thoughtsTokenCount", "thoughts_token_count"),
+    total_tokens: u64_field("totalTokenCount", "total_token_count"),
+    ..ProviderUsage::default()
+  };
+
+  let sum_modality = |arr_k1: &str, arr_k2: &str| -> (Option<u64>, Option<u64>) {
+    let Some(arr) = meta
+      .get(arr_k1)
+      .or_else(|| meta.get(arr_k2))
+      .and_then(serde_json::Value::as_array)
+    else {
+      return (None, None);
+    };
+    let mut text = 0u64;
+    let mut image = 0u64;
+    let mut saw_text = false;
+    let mut saw_image = false;
+    for item in arr {
+      let count = item
+        .get("tokenCount")
+        .or_else(|| item.get("token_count"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+      match item
+        .get("modality")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_uppercase)
+        .as_deref()
+      {
+        Some("IMAGE") => {
+          image += count;
+          saw_image = true;
+        }
+        Some(_) => {
+          text += count;
+          saw_text = true;
+        }
+        None => {}
+      }
+    }
+    (saw_text.then_some(text), saw_image.then_some(image))
+  };
+
+  let (in_text, in_img) = sum_modality("promptTokensDetails", "prompt_tokens_details");
+  if in_text.is_some() || in_img.is_some() {
+    usage.input_text_tokens = in_text;
+    usage.input_image_tokens = in_img;
+  } else {
+    usage.input_text_tokens = u64_field("promptTokenCount", "prompt_token_count");
+  }
+
+  let (out_text, out_img) = sum_modality("candidatesTokensDetails", "candidates_tokens_details");
+  if out_text.is_some() || out_img.is_some() {
+    usage.output_text_tokens = out_text;
+    usage.output_image_tokens = out_img;
+  } else {
+    usage.output_image_tokens = u64_field("candidatesTokenCount", "candidates_token_count");
+  }
+
+  (!usage.is_empty()).then_some(usage)
+}
+
 /// Parses a Gemini `generateContent` JSON response and extracts the first returned image bytes.
 pub fn parse_response_payload(
   raw_bytes: &[u8],
@@ -149,6 +225,7 @@ pub fn parse_response_payload(
     .get("responseId")
     .and_then(serde_json::Value::as_str)
     .map(str::to_string);
+  let usage = parse_usage_from_json(&parsed);
 
   let candidates = parsed
     .get("candidates")
@@ -181,6 +258,7 @@ pub fn parse_response_payload(
             raw_response_bytes: raw_bytes.to_vec(),
             provider_request_id,
             returned_model,
+            usage,
           });
         }
       }
@@ -195,7 +273,11 @@ pub fn parse_response_payload(
 
 fn sanitize_error(raw: &str, explicit_key: Option<&str>) -> String {
   let mut out = redact_secret(raw, explicit_key);
-  for env_name in ["ARTFLOW_HUMAN_GOOGLE_KEY", HUMAN_API_KEY_ENV] {
+  for env_name in [
+    "ARTFLOW_SECRET_GOOGLE",
+    "ARTFLOW_HUMAN_GOOGLE_KEY",
+    HUMAN_API_KEY_ENV,
+  ] {
     if let Ok(key) = std::env::var(env_name)
       && !key.is_empty()
     {
@@ -239,9 +321,10 @@ fn dispatch_google_with_base(
     .map(str::trim)
     .filter(|k| !k.is_empty())
     .ok_or_else(|| {
-      ProviderDispatchError::LocalError(format!(
-        "Missing Google API key. Pass `--secret google=<file>` (or set `ARTFLOW_HUMAN_GOOGLE_KEY` / `{HUMAN_API_KEY_ENV}`)."
-      ))
+      ProviderDispatchError::LocalError(
+        "Missing Google API key. Pass `--secret google=<file>` (or set `ARTFLOW_SECRET_GOOGLE`)."
+          .into(),
+      )
     })?
     .to_string();
 

@@ -53,6 +53,7 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     await paintOk.click();
     const runBtn = page.locator('.run-node');
     await expect(runBtn).toHaveText('Generate · 1 paid request');
+    await expect(page.locator('.cost-hint')).toContainText('Pricing unavailable for mock-ok');
     await expect(runBtn).toBeEnabled();
     let refreshes = 0;
     page.on('request', r => {
@@ -62,6 +63,7 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     await expect(paintOk.locator('img.node-thumb')).toBeVisible({ timeout: 10_000 });
 
     await expect(runBtn).toHaveText('Generate again · 1 paid request');
+    await expect(page.locator('.sidebar [role="status"]')).toContainText('$0.136');
     expect(refreshes).toBe(1);
     let attempts = await getAttempts();
     expect(attempts.filter((a) => a.node_id === 'paint_ok')).toHaveLength(1);
@@ -98,12 +100,14 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     await expect(dialog).toBeHidden();
     await expect(page.locator('.sidebar')).toBeVisible();
 
-    // 4. OpenAI text-only generation (JSON) and image-attached edit (multipart).
+    // 4. OpenAI text-only generation (JSON, priced model) and image-attached edit (multipart, unpriced model).
     await page.locator('[data-node="paint_oai_gen"]').click();
+    await expect(page.locator('.cost-hint')).toContainText('Est. ~$0.032 / request');
     await runBtn.click();
     await expect(page.locator('[data-node="paint_oai_gen"] img.node-thumb')).toBeVisible({
       timeout: 10_000,
     });
+    await expect(page.locator('.sidebar [role="status"]')).toContainText('$0.032');
 
     await page.getByTitle('Fit graph').click();
     await page.locator('[data-node="paint_oai_edit"]').click();
@@ -153,8 +157,15 @@ test('armed paid workflow exercises wiremock Google/OpenAI success, replay, stal
     await expect(page.getByRole('alert')).toContainText('provider may have billed');
     await expect(runBtn).toHaveText('Send another paid request');
     await page.getByRole('button', { name: 'View attempt' }).click();
+    await expect(page.locator('.spend-summary')).toContainText('Est. spend:');
+    await expect(page.locator('.spend-summary')).toContainText('1 maybe billed');
+    await expect(page.locator('.spend-summary')).toContainText('1 unpriced');
     await expect(page.locator('.attempt.active')).toContainText('unknown');
+    await expect(page.locator('.attempt.active')).toContainText('Maybe billed');
     await expect(page.locator('.attempt.active')).toBeFocused();
+    await expect(page.locator('.attempt', { hasText: 'OpenAI Generate' })).toContainText('~$0.032');
+    await expect(page.locator('.attempt', { hasText: 'OpenAI Edit' })).toContainText('Cost unknown');
+    await saveSheet(page, 'e2e-paid-attempts-costs', false);
     await page.getByRole('button', { name: 'Runs', exact: true }).click();
     await expect(page.getByLabel('History filter')).toHaveValue('current');
     await expect(page.locator('.run-summary')).toHaveCount(attempts.length + 1);

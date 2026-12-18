@@ -55,13 +55,16 @@ Both sides read and write the **same files in Git**:
   isolate per-asset entries) and `core.load_text@1` turns them into live
   editable cards on the canvas. Tweaking them needs no Rust recompilation, and
   editing one item leaves sibling branches cached.
-- **Paid generation is human-triggered and pinned:** Hosted image models cost
-  money and produce a different sample on each call. Artflow separates offline
-  preparation (`artflow prepare`, which builds local inputs and freezes the
-  exact request with zero network calls) from actual generation (triggered by
-  the user from an armed UI or interactive terminal). Every attempt is archived
-  permanently; once you pick a favorite, `artflow pin` records it in
-  `artflow.lock` so future builds replay it offline.
+- **Paid generation is controllable, cost-transparent, and pinned:** Hosted
+  image models cost money and produce a different sample on each call. Artflow
+  separates offline preparation (`artflow prepare`, which builds local inputs,
+  freezes the exact request, and prints a pre-flight USD estimate with zero
+  network calls) from dispatch (triggered either from an armed UI or via
+  `artflow generate` with explicit `--allow-paid-generation`, frozen
+  `--prep`/`--request`, `--secret NAME=PATH`, and optional `--max-cost-usd`).
+  Every attempt records exact provider-reported tokens and estimated USD cost
+  in console/JSON output and the UI; once you pick a favorite, `artflow pin`
+  records it in `artflow.lock` so future builds replay it offline.
 
 ---
 
@@ -150,10 +153,12 @@ Once the graph is on screen, a brief walkthrough helps new users feel at home:
 ### 5. Paid generation, pinning, and locked exports
 
 When a pipeline includes paid image nodes and you're ready to lock in results:
-1. Run paid nodes from the armed UI (or have the AI run
-   `artflow prepare <pipeline>:<target>` and run the printed `artflow generate`
-   command in your terminal). Editing upstream inputs marks the paid node stale
-   while keeping its previous output visible until you choose to regenerate.
+1. Run paid nodes from the armed UI, or run `artflow prepare <pipeline>:<target> --json`
+   followed by `artflow generate <pipeline>:<target> --allow-paid-generation --prep <id> --request <digest> --secret <provider>=<path> --json`
+   when a secret file is provided (for example via T3 secret delivery). Both
+   console output and the History tab report estimated USD cost per call and
+   rolling spend. Editing upstream inputs marks the paid node stale while
+   keeping its previous output visible until you choose to regenerate.
 2. Pin the winning archived attempt into Git:
    ```bash
    artflow pin <pipeline>:<target> --attempt <attempt-id>

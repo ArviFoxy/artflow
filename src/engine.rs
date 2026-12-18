@@ -9,7 +9,8 @@ use crate::lockfile::{
 use crate::nodes::image_ops::{ImageDiffResult, compute_image_diff};
 use crate::provider::{
   DEFAULT_HOURLY_CALL_LIMIT, FrozenProviderRequest, GenerateOptions, ProviderAdapter,
-  ProviderContext, ProviderNode, SecretStore, dispatch_prepared_with,
+  ProviderContext, ProviderNode, SecretStore, dispatch_prepared_with, env_hourly_usd_limit,
+  estimate_preflight_cost, format_preflight_price_note,
 };
 use crate::store::{
   AttemptOutcome, AttemptRecord, CachedWorkEntry, DirtyFileDiff, GitProvenance, NodeRunRecord,
@@ -1497,6 +1498,22 @@ fn record_preparation(
   let prep_id = format!("prep-{}", &raw_id[..10]);
   let confirm_code = raw_id[10..14].to_ascii_uppercase();
   let prompt_preview: String = frozen.prompt_text.chars().take(240).collect();
+  let estimated_cost = estimate_preflight_cost(
+    &frozen.model,
+    frozen.prompt_text.len(),
+    frozen.input_pngs.len(),
+    &frozen.params,
+  );
+  let resolved_price_note = if estimated_cost.is_some() {
+    format_preflight_price_note(
+      &frozen.model,
+      frozen.prompt_text.len(),
+      frozen.input_pngs.len(),
+      &frozen.params,
+    )
+  } else {
+    price_note.to_string()
+  };
 
   let prep = PrepRecord {
     prep_id: prep_id.clone(),
@@ -1519,7 +1536,8 @@ fn record_preparation(
     input_image_sha256s: frozen.input_image_sha256s.clone(),
     params: frozen.params.clone(),
     matching_attempts,
-    price_note: price_note.to_string(),
+    price_note: resolved_price_note,
+    estimated_cost,
     run_id: run.run_id.clone(),
   };
 
@@ -2056,8 +2074,9 @@ fn run_node_from_ui_inner(
       prep_id: id.into(),
       expected_request_digest: digest.into(),
       max_requests: 1,
-      require_tty: false,
       hourly_limit: DEFAULT_HOURLY_CALL_LIMIT,
+      max_cost_usd: None,
+      hourly_usd_limit: env_hourly_usd_limit(),
     })
   } else {
     None

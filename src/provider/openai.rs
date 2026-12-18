@@ -2,7 +2,7 @@ use crate::error::{ArtflowError, Result};
 use crate::graph::{ExecutionClass, NodeDescriptor, ResolvedNode, SocketSpec};
 use crate::provider::{
   FrozenProviderRequest, MAX_PROVIDER_RESPONSE_BYTES, OPENAI_IMAGE_NODE_TYPE, ProviderContext,
-  ProviderDispatchError, ProviderNode, ProviderResponse, redact_secret,
+  ProviderDispatchError, ProviderNode, ProviderResponse, ProviderUsage, redact_secret,
 };
 use crate::value::{ImageData, Value, ValueType, canonical_json_bytes, sha256_hex};
 use base64::Engine as _;
@@ -153,6 +153,48 @@ pub fn build_edits_multipart_payload(req: &FrozenProviderRequest, boundary: &str
   body
 }
 
+/// Parses OpenAI Images API `usage` into modality-split `ProviderUsage`.
+pub fn parse_usage_from_json(parsed: &serde_json::Value) -> Option<ProviderUsage> {
+  let u = parsed.get("usage")?;
+  let mut usage = ProviderUsage {
+    total_tokens: u.get("total_tokens").and_then(serde_json::Value::as_u64),
+    ..ProviderUsage::default()
+  };
+
+  if let Some(in_det) = u.get("input_tokens_details") {
+    usage.input_text_tokens = in_det.get("text_tokens").and_then(serde_json::Value::as_u64);
+    usage.input_image_tokens = in_det
+      .get("image_tokens")
+      .and_then(serde_json::Value::as_u64);
+    usage.cached_input_tokens = in_det
+      .get("cached_tokens")
+      .and_then(serde_json::Value::as_u64);
+  }
+  if usage.input_text_tokens.is_none() && usage.input_image_tokens.is_none() {
+    usage.input_text_tokens = u
+      .get("input_tokens")
+      .or_else(|| u.get("prompt_tokens"))
+      .and_then(serde_json::Value::as_u64);
+  }
+
+  if let Some(out_det) = u.get("output_tokens_details") {
+    usage.output_text_tokens = out_det
+      .get("text_tokens")
+      .and_then(serde_json::Value::as_u64);
+    usage.output_image_tokens = out_det
+      .get("image_tokens")
+      .and_then(serde_json::Value::as_u64);
+  }
+  if usage.output_text_tokens.is_none() && usage.output_image_tokens.is_none() {
+    usage.output_image_tokens = u
+      .get("output_tokens")
+      .or_else(|| u.get("completion_tokens"))
+      .and_then(serde_json::Value::as_u64);
+  }
+
+  (!usage.is_empty()).then_some(usage)
+}
+
 /// Parses an OpenAI Images API JSON response and extracts the first returned PNG image.
 pub fn parse_response_payload(
   raw_bytes: &[u8],
@@ -175,6 +217,7 @@ pub fn parse_response_payload(
     });
   }
 
+  let usage = parse_usage_from_json(&parsed);
   let data = parsed
     .get("data")
     .and_then(serde_json::Value::as_array)
@@ -200,6 +243,7 @@ pub fn parse_response_payload(
         raw_response_bytes: raw_bytes.to_vec(),
         provider_request_id,
         returned_model: None,
+        usage,
       });
     }
   }
@@ -238,9 +282,10 @@ fn dispatch_openai_with_base(
     .map(str::trim)
     .filter(|k| !k.is_empty())
     .ok_or_else(|| {
-      ProviderDispatchError::LocalError(format!(
-        "Missing OpenAI API key. Pass `--secret openai=<file>` (or set `{HUMAN_API_KEY_ENV}`)."
-      ))
+      ProviderDispatchError::LocalError(
+        "Missing OpenAI API key. Pass `--secret openai=<file>` (or set `ARTFLOW_SECRET_OPENAI`)."
+          .into(),
+      )
     })?
     .to_string();
 

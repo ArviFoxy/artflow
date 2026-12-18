@@ -7,7 +7,7 @@ use crate::graph::{
   ExecutionClass, LoadedProject, NodeContext, NodeRegistry, ResolvedPipeline, load_project,
 };
 use crate::lockfile::load_lockfile;
-use crate::provider::SecretStore;
+use crate::provider::{SecretStore, estimate_preflight_cost, summarize_spend};
 use crate::store::Store;
 use crate::value::{Value, ValueType, sha256_hex};
 use crate::watch::ProjectWatch;
@@ -267,6 +267,7 @@ async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
       let mut locks = serde_json::Map::new();
       let mut previews = serde_json::Map::new();
       let mut sources = serde_json::Map::new();
+      let mut cost_estimates = serde_json::Map::new();
       for (id, pipe) in &proj.pipelines {
         let keys: BTreeMap<_, _> = pipe
           .nodes
@@ -285,10 +286,33 @@ async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
         if let Ok(lock) = load_lockfile(pipe) {
           locks.insert(id.clone(), json!(lock));
         }
-        previews.insert(
-          id.clone(),
-          json!(collect_pipeline_node_previews(pipe, &state.registry, None)),
-        );
+        let pipe_previews = collect_pipeline_node_previews(pipe, &state.registry, None);
+        let pipe_costs: BTreeMap<_, _> = pipe
+          .nodes
+          .iter()
+          .filter_map(|(name, node)| {
+            if node.execution_class != ExecutionClass::Provider {
+              return None;
+            }
+            let model = node.params.get("model").and_then(serde_json::Value::as_str)?;
+            let prompt_bytes = node
+              .bindings
+              .get("prompt")
+              .and_then(|refs| refs.first())
+              .and_then(|r| pipe_previews.get(&r.node))
+              .and_then(|v| v.get("text"))
+              .and_then(serde_json::Value::as_str)
+              .map_or(0, str::len);
+            let image_count = node
+              .bindings
+              .get("images")
+              .map_or(0, Vec::len);
+            let est = estimate_preflight_cost(model, prompt_bytes, image_count, &node.params)?;
+            Some((name, est))
+          })
+          .collect();
+        cost_estimates.insert(id.clone(), json!(pipe_costs));
+        previews.insert(id.clone(), json!(pipe_previews));
       }
       let available_secrets = state.secrets.available_names();
       let payload = json!({
@@ -302,6 +326,7 @@ async fn api_project(State(state): State<Arc<ViewerState>>) -> Response {
         "pipelines": proj.pipelines,
         "lockfiles": locks,
         "node_previews": previews,
+        "node_cost_estimates": cost_estimates,
         "source_keys": sources,
       });
       axum::Json(payload).into_response()
@@ -559,14 +584,14 @@ async fn api_attempts(
   State(state): State<Arc<ViewerState>>,
   Query(q): Query<PipelineQuery>,
 ) -> Response {
-  match state.store.list_attempts(q.pipeline.as_deref()) {
-    Ok(mut attempts) => {
-      for attempt in &mut attempts {
-        if attempt.preparation_run_id.is_none() {
-          attempt.preparation_run_id = state.store.preparation_run_id(attempt);
-        }
-      }
-      axum::Json(json!({ "attempts": attempts })).into_response()
+  match state.store.list_attempts_enriched(q.pipeline.as_deref()) {
+    Ok(attempts) => {
+      let spend_summary = summarize_spend(&attempts);
+      axum::Json(json!({
+        "attempts": attempts,
+        "spend_summary": spend_summary,
+      }))
+      .into_response()
     }
     Err(e) => (
       StatusCode::INTERNAL_SERVER_ERROR,
