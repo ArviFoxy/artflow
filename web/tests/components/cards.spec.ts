@@ -31,16 +31,16 @@ test.describe('Isolated node card gallery & invariants', () => {
 
     await textarea.fill('Add rim lighting');
     await expect(card).toHaveClass(/\bdirty\b/);
-    await expect(card.locator('.card-dirty-bar')).toBeVisible();
+    await expect(card.locator('.draft-badge')).toBeVisible();
 
     // Discard restores clean state.
-    await card.getByRole('button', { name: 'Discard' }).click();
+    await page.getByRole('button', { name: 'Discard' }).click();
     await expect(textarea).toHaveValue('');
     await expect(card).not.toHaveClass(/\bdirty\b/);
 
     // Edit and save pushes through DraftTransport.save().
     await textarea.fill('Crisp silhouette');
-    await card.getByRole('button', { name: 'Save & commit' }).click();
+    await page.getByRole('button', { name: 'Save & commit' }).click();
     await expect(card).not.toHaveClass(/\bdirty\b/);
     const saved = await page.evaluate(
       () => (window as unknown as { __harnessSaved: Array<{ value: unknown }> }).__harnessSaved
@@ -60,12 +60,12 @@ test.describe('Isolated node card gallery & invariants', () => {
     await expect(hexInput).toHaveValue('#ffd91a');
 
     await hexInput.fill('#nothex');
-    await expect(card.locator('.card-dirty-err')).toContainText('six-digit hex');
-    await expect(card.getByRole('button', { name: 'Save & commit' })).toBeDisabled();
+    await expect(page.locator('.draft-error')).toContainText('six-digit hex');
+    await expect(page.getByRole('button', { name: 'Save & commit' })).toBeDisabled();
 
     await hexInput.fill('#38bdf8');
-    await expect(card.locator('.card-dirty-err')).toHaveCount(0);
-    await expect(card.getByRole('button', { name: 'Save & commit' })).toBeEnabled();
+    await expect(page.locator('.draft-error')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Save & commit' })).toBeEnabled();
 
     await assertUiInvariants(page);
     errors.assertNoErrors();
@@ -80,8 +80,23 @@ test.describe('Isolated node card gallery & invariants', () => {
 
     await numInput.fill('9.5');
     await expect(card).toHaveClass(/\bdirty\b/);
-    await card.getByRole('button', { name: 'Save & commit' }).click();
+    await page.getByRole('button', { name: 'Save & commit' }).click();
     await expect(card).not.toHaveClass(/\bdirty\b/);
     errors.assertNoErrors();
   });
+});
+
+test('unbounded scalar has no slider and an incomplete value cannot commit the previous number', async ({ page }) => {
+  const errors = attachErrorCollector(page);
+  await page.goto('/harness.html?fixture=scalar-unbounded');
+  const number = page.getByLabel('Numeric value');
+  await expect(page.getByRole('slider')).toHaveCount(0);
+  await number.fill('9');
+  await number.fill('');
+  await number.blur();
+  await expect(number).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.getByText('Save & commit')).toBeDisabled();
+  await page.getByText('Discard').click();
+  await expect(number).toHaveValue('42');
+  errors.assertNoErrors();
 });

@@ -1,11 +1,9 @@
-.edit-inline {overflow:hidden}
-.edit-inline footer {display:flex;gap:8px;justify-content:end;margin:12px 0 0}
-.edit-inline footer button {min-height:34px}
+.edit-inline {min-width:0}
 .edit-inline .source-file {color:#9fa9b8;font-size:12px;margin-bottom:14px}
 .edit-inline [role=alert] {padding:0 24px;color:#ff9e94;overflow-wrap:anywhere}
 .edit-body textarea,.yaml-editor .cm-editor {display:block;width:100%;height:min(47vh,450px);border-radius:10px;
   min-height:200px;outline:none;color:#e0e6ed;background:#13161c;border:0}
-.edit-body textarea {font:15px/1.7 "Segoe UI",sans-serif;padding:14px 16px;resize:vertical}
+.edit-body textarea {field-sizing:content;min-height:108px;max-height:min(50dvh,480px);height:auto;font:15px/1.7 "Segoe UI",sans-serif;padding:14px 16px;resize:vertical}
 .edit-body textarea::placeholder {color:#a1acbc;font-style:italic;opacity:.65}
 .yaml-editor .cm-editor {display:flex;font-size:15px}
 .yaml-editor .cm-scroller {overflow:auto}
@@ -16,11 +14,13 @@
 .edit-diff span {display:block}
 .edit-diff .add{color:#95ebba;background:#1b392c}
 .edit-diff .del{color:#feaab0;background:#432730}
-.studio {display:grid;grid-template-columns:306px 1fr;gap:24px;padding:18px 0 24px;
+color-studio {display:block}
+.expand-wheel {display:none}
+.studio {--wheel-size:264px;display:grid;grid-template-columns:306px minmax(0,1fr);gap:24px;padding:18px 0 24px;
   background:radial-gradient(ellipse at 24% 40%,color-mix(in srgb,var(--chosen) 8%,transparent),transparent 56%)}
 .wheel-pane {display:flex;align-items:center;justify-content:space-between;flex-direction:column;gap:26px;padding-top:16px}
 .wheel {position:relative;isolation:isolate}
-.wheel::before {content:"";position:absolute;inset:-15px auto auto -15px;width:294px;height:294px;
+.wheel::before {content:"";position:absolute;inset:-15px auto auto -15px;width:calc(var(--wheel-size) + 30px);height:calc(var(--wheel-size) + 30px);
   background:repeating-conic-gradient(#ffffff55 0 .4deg,transparent .4deg 3deg);
   mask:radial-gradient(circle,transparent 67%,black 67.5% 70%,transparent 70.4%);z-index:-1}
 .wheel svg {display:block}
@@ -28,7 +28,7 @@
 .palette {max-width:300px;flex-wrap:wrap;gap:8px;color:#aab3c1;font-size:12px;min-height:32px}
 .palette span{margin-left:6px}
 .palette button,.ramp button {padding:0;border:none;min-height:0}
-.palette button {width:23px;height:23px;border-radius:50%;box-shadow:0 0 0 1px #ffffff2a inset}
+.palette button {width:28px;height:28px;border-radius:50%;box-shadow:0 0 0 1px #ffffff2a inset}
 .palette button:hover,.ramp button:hover {outline:2px solid white;outline-offset:2px;z-index:1}
 .mix-pane {min-width:0}
 .color-pair {border-radius:12px;overflow:hidden}
@@ -52,7 +52,24 @@
 .ramp button {height:33px;flex:1;border-radius:0}
 .ramp button:first-child {border-radius:7px 0 0 7px}
 .ramp button:last-child {border-radius:0 7px 7px 0}
-@container(max-width:710px){.studio{grid-template-columns:1fr;padding:15px 0}.wheel-pane{gap:16px}}
+@container(max-width:680px){
+  .studio {--wheel-size:158px;grid-template-columns:minmax(0,1fr);padding:0;gap:10px}
+  .studio.expanded {--wheel-size:246px}
+  .mix-pane {grid-row:1}
+  .wheel-pane {gap:8px;padding-top:10px}
+  .color-pair>* {height:66px;padding:10px 12px}
+  .color-tools {gap:5px;margin:10px 0 12px}
+  .studio .hex-field {width:94px}
+  .channel {grid-template-columns:60px minmax(0,1fr) 60px;gap:9px;margin-top:5px}
+  .harmonies {margin:12px 0 8px;gap:12px}
+  .ramp button {height:28px}
+  .expand-wheel {display:inline-flex;min-height:24px;font-size:12px;padding:2px 8px;color:#c6d1de}
+  .palette {gap:6px;justify-content:center}
+}
+@media(pointer:coarse){
+  .palette button {height:40px;width:40px}
+  .studio .ramp button {min-width:0;height:40px}
+}
 .edit-body textarea:focus-visible {box-shadow:0 0 0 1px #8ce5c585 inset}
 .yaml-editor .cm-editor {height:auto;max-height:42vh;min-height:135px}
 .yaml-editor .cm-scroller {font-size:14px}

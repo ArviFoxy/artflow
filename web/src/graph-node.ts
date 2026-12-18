@@ -125,6 +125,7 @@ export class GraphNode extends NodePart {
   @property() status: NodeStatus | 'idle' = 'idle';
   @property({ type: Boolean }) selected = false;
   @property({ type: Boolean }) stale = false;
+  @property({ type: Boolean }) changed = false;
 
   private customBody?: { key: string; el: HTMLElement };
 
@@ -132,8 +133,22 @@ export class GraphNode extends NodePart {
     this.dispatchEvent(new CustomEvent('select-node', { detail: this.node.id }));
   }
 
-  private keyDown(event: KeyboardEvent) {
-    if (event.key === 'Enter') this.select();
+  private statusLabel() {
+    return this.historical && this.status === 'idle'
+      ? 'Not executed in this run' : this.status.replace('_', ' ');
+  }
+
+  private activate(event: MouseEvent) {
+    const target = event.target as Element;
+    if (target.closest('button, input, select, textarea, [contenteditable], a, direction-dial[editable]')) {
+      // Touch editors open the full inspector when there is no room beside the graph.
+      if (target.closest('.node-activate') ||
+          (event.detail && target.closest('input, textarea, direction-dial') && matchMedia('(width < 700px)').matches)) {
+        this.select();
+      }
+      return;
+    }
+    this.select();
   }
 
   private renderBody() {
@@ -145,7 +160,7 @@ export class GraphNode extends NodePart {
         node,
         content: this.contentPreview,
         imageUrl: this.imageUrl,
-        draft: this.draft,
+        draft: this.historical ? undefined : this.draft,
         drafts: this.drafts,
         swatches: this.swatches,
         historical: this.historical,
@@ -181,38 +196,6 @@ export class GraphNode extends NodePart {
     return html`<node-value .value=${this.contentPreview}></node-value>`;
   }
 
-  private renderDirtyBar() {
-    const draft = this.draft;
-    if (this.historical || !draft || !this.drafts || (!draft.dirty && !draft.message)) {
-      return nothing;
-    }
-    const changed = draft.initialText !== draft.draftText;
-    return html`<div
-      class="card-dirty-bar"
-      @click=${(e: Event) => e.stopPropagation()}
-      @pointerdown=${(e: Event) => e.stopPropagation()}
-    >
-      ${draft.error || draft.message
-        ? html`<div class="card-dirty-err" role="alert">${draft.error || draft.message}</div>`
-        : nothing}
-      <div class="card-dirty-actions">
-        <button
-          ?disabled=${draft.saving}
-          @click=${() => this.drafts!.discard(this.pipelineId, this.node.id)}
-        >
-          Discard
-        </button>
-        <button
-          class="primary"
-          ?disabled=${!changed || !!draft.error || draft.saving}
-          @click=${() => void this.drafts!.save(this.pipelineId, this.node.id)}
-        >
-          ${draft.saving ? 'Saving...' : 'Save & commit'}
-        </button>
-      </div>
-    </div>`;
-  }
-
   render() {
     const { node, rect, status, draft } = this;
     const isDirty = !this.historical && !!draft?.dirty;
@@ -220,24 +203,31 @@ export class GraphNode extends NodePart {
       selected: this.selected,
       stale: this.stale,
       dirty: isDirty,
+      changed: this.changed,
+      unexecuted: this.historical && status === 'idle',
       'hidden-node-revealed': !!node.hidden,
       ['status-' + status]: true,
     });
     return html`<div
       title=${this.stale ? 'Last rendered image. Inputs have changed.' : nothing}
       class="node-card ${classes}"
-      tabindex="0"
-      role="button"
-      aria-label=${node.title}
       data-node=${node.id}
       data-group=${node.group ?? nothing}
       style="left:${rect.x}px; top:${rect.y}px; width:${rect.w}px; height:${rect.h}px;"
-      @click=${this.select}
-      @keydown=${this.keyDown}
+      @click=${this.activate}
     >
       <div class="node-head cat-${node.category.toLowerCase()}">
-        <span class="node-title" title=${node.title}>${node.title}</span>
-        <span class="status-dot ${status}" title=${status.replace('_', ' ')}></span>
+        <button class="node-activate" aria-label=${node.title} aria-pressed=${this.selected}>
+          <span class="node-title" title=${node.title}>${node.title}</span>
+        </button>
+        ${isDirty ? html`<span class="draft-badge ${draft.error ? 'invalid' : ''}"
+          title=${draft.error || draft.message || 'Unsaved draft'}>
+          ${draft.disk ? 'Conflict' : draft.error ? 'Invalid' : 'Draft'}
+        </span>` : nothing}
+        ${this.stale ? html`<span class="output-badge">Stale</span>` : nothing}
+        ${this.changed ? html`<span class="output-badge">Changed</span>` : nothing}
+        <span class="status-dot ${status}" role="img"
+          aria-label=${this.statusLabel()} title=${this.statusLabel()}></span>
       </div>
       <node-sockets .inputs=${node.inputs} .outputs=${node.outputs}></node-sockets>
       ${this.renderBody()}
@@ -251,7 +241,6 @@ export class GraphNode extends NodePart {
             .height=${rect.thumbH}
           ></node-image>`
         : nothing}
-      ${this.renderDirtyBar()}
     </div>`;
   }
 }

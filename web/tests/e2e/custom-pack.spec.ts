@@ -26,7 +26,7 @@ test('custom NodePack loads its Lit UI bundle from /api/v1/nodes/ui and runs cle
   expect(manifest.bundles.some((b: { id: string }) => b.id === 'demo')).toBe(true);
 
   await badgeCard.click();
-  await page.getByRole('button', { name: 'Run with all stale dependencies' }).click();
+  await page.getByRole('button', { name: 'Run node' }).click();
   await expect(badgeCard.locator('img.node-thumb')).toBeVisible({ timeout: 10_000 });
   const thumbH = await badgeCard
     .locator('.node-thumb-wrap')

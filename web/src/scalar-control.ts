@@ -1,4 +1,5 @@
 import { LitElement, html, nothing } from 'lit';
+import { live } from 'lit/directives/live.js';
 import { customElement, property } from 'lit/decorators.js';
 
 export interface ScalarParams {
@@ -19,17 +20,18 @@ export class ScalarControl extends LitElement {
   @property({ type: Boolean, reflect: true }) compact = false;
   @property({ type: Boolean, reflect: true }) disabled = false;
 
-  private emitValue(next: number) {
-    if (!Number.isFinite(next)) return;
-    const min = this.params.min;
-    const max = this.params.max;
-    const clamped =
-      min != null && max != null ? Math.max(min, Math.min(max, next)) : next;
-    this.dispatchEvent(
-      new CustomEvent('scalar-change', {
-        detail: { ...this.params, value: clamped },
-      })
-    );
+  @property({ attribute: false }) invalidInput?: string;
+
+  private emitValue(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const value = input.valueAsNumber;
+    const { min, max } = this.params;
+    const error = !Number.isFinite(value) ? 'Enter a number'
+      : min != null && value < min ? `Minimum value is ${min}`
+      : max != null && value > max ? `Maximum value is ${max}` : '';
+    this.dispatchEvent(new CustomEvent('scalar-change', {
+      detail: { ...this.params, value, error, raw: input.value },
+    }));
   }
 
   private onKeyDown(e: KeyboardEvent) {
@@ -41,10 +43,9 @@ export class ScalarControl extends LitElement {
 
   render() {
     const val = Number.isFinite(this.params.value) ? this.params.value : 0;
-    const min = this.params.min ?? 0;
-    const max = this.params.max ?? Math.max(1, Math.abs(val) * 2);
-    const step = this.params.step ?? (max - min <= 2 ? 0.01 : 0.1);
-    const hasRange = max > min;
+    const { min, max } = this.params;
+    const hasRange = min != null && max != null && Number.isFinite(min) && Number.isFinite(max) && max > min;
+    const step = this.params.step ?? (hasRange && max - min <= 2 ? 0.01 : 0.1);
     const pct = hasRange
       ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100))
       : 0;
@@ -59,8 +60,7 @@ export class ScalarControl extends LitElement {
             ?disabled=${this.disabled}
             style="--progress:${pct}%"
             .value=${String(val)}
-            @input=${(e: Event) =>
-              this.emitValue((e.currentTarget as HTMLInputElement).valueAsNumber)}
+            @input=${this.emitValue}
             @keydown=${this.onKeyDown}
           />`
         : nothing}
@@ -72,10 +72,12 @@ export class ScalarControl extends LitElement {
           min=${this.params.min ?? nothing}
           max=${this.params.max ?? nothing}
           ?disabled=${this.disabled}
-          .value=${String(val)}
-          @input=${(e: Event) => {
-            const el = e.currentTarget as HTMLInputElement;
-            if (Number.isFinite(el.valueAsNumber)) this.emitValue(el.valueAsNumber);
+          required
+          aria-invalid=${this.invalidInput !== undefined}
+          .value=${live(this.invalidInput ?? String(val))}
+          @input=${this.emitValue}
+          @blur=${(event: Event) => {
+            if (!(event.target as HTMLInputElement).validity.valid) this.emitValue(event);
           }}
           @keydown=${this.onKeyDown}
         />

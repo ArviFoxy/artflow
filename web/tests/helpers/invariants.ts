@@ -69,7 +69,7 @@ export interface InvariantOptions {
 
 /**
  * Checks structural layout invariants in unscaled stage coordinates across every visible `.node-card`:
- *  - No descendant overflows its card box (excluding `.sock-dot` and floating `.card-dirty-bar`).
+ *  - No descendant overflows its card box (except socket dots).
  *  - No unintended textarea clipping on short editable text or <=10-line YAML cards.
  *  - Every `.sock-dot` aligns with ELK's `socketYOffset(idx)`.
  *  - Optionally: zero pairwise card overlaps and full group-frame containment.
@@ -115,9 +115,9 @@ export async function assertUiInvariants(page: Page, opts: InvariantOptions = {}
         let visRight = r.right;
         let visBottom = r.bottom;
 
-        // 1. Descendant bounding-box overflow check (never uses card.scrollHeight so dirty bars pass).
+        // 1. Descendant bounding-box overflow check including active draft indicators.
         for (const el of card.querySelectorAll<HTMLElement>('*')) {
-          if (el.classList.contains('sock-dot') || el.closest('.card-dirty-bar')) continue;
+          if (el.classList.contains('sock-dot')) continue;
           const cr = el.getBoundingClientRect();
           if (cr.width === 0 && cr.height === 0) continue;
           const overTop = (r.top - cr.top) / scale;

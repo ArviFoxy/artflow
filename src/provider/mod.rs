@@ -332,6 +332,7 @@ where
   let mut attempt = AttemptRecord {
     attempt_id: attempt_id.clone(),
     prep_id: prep.prep_id.clone(),
+    preparation_run_id: Some(prep.run_id.clone()),
     project_id: project.manifest.project_id.clone(),
     pipeline_id: prep.pipeline_id.clone(),
     target: prep.target.clone(),

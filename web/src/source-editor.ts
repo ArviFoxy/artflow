@@ -5,7 +5,6 @@ import { EditorView } from '@codemirror/view';
 import { yaml } from '@codemirror/lang-yaml';
 import { linter } from '@codemirror/lint';
 import { oneDark } from '@codemirror/theme-one-dark';
-import { parseDocument } from 'yaml';
 import { diffLines } from 'diff';
 import type { ContentPreview, ColorSwatch, ResolvedNode } from './types';
 import type { NodeDraftStore } from './drafts';
@@ -119,14 +118,12 @@ export class SourceEditor extends LitElement {
               }
             },
           }),
-          linter((view) =>
-            parseDocument(view.state.doc.toString()).errors.map((e) => ({
-              from: e.pos[0],
-              to: Math.min(view.state.doc.length, e.pos[1]),
-              severity: 'error',
-              message: e.message,
-            }))
-          ),
+          linter((view) => {
+            const current = this.drafts.get(pid, nid);
+            return current?.diagnostic && current.draftText === view.state.doc.toString()
+              ? [{ ...current.diagnostic, severity: 'error', message: current.error }]
+              : [];
+          }),
           EditorView.updateListener.of((update) => {
             if (update.docChanged && !this.syncingCm) {
               this.drafts.setYamlText(pid, nid, update.state.doc.toString());
@@ -242,6 +239,7 @@ export class SourceEditor extends LitElement {
 
     return html`<div class="edit-inline">
       <div class="source-file">${src.file}</div>
+      ${!draft.dirty && draft.message ? html`<p role="alert">${draft.message}</p>` : nothing}
       <div class="edit-body" ?inert=${draft.saving}>
         ${customEl
           ? customEl
@@ -268,26 +266,6 @@ export class SourceEditor extends LitElement {
             </details>`
           : nothing}
       </div>
-      ${draft.error || draft.message
-        ? html`<p role="alert">${draft.error || draft.message}</p>`
-        : nothing}
-      ${changed || draft.error
-        ? html`<footer>
-            <button
-              ?disabled=${draft.saving}
-              @click=${() => this.drafts.discard(this.pipelineId, this.node.id)}
-            >
-              Discard
-            </button>
-            <button
-              class="primary"
-              ?disabled=${!changed || !!draft.error || draft.saving}
-              @click=${() => void this.drafts.save(this.pipelineId, this.node.id)}
-            >
-              ${draft.saving ? 'Saving...' : 'Save & commit'}
-            </button>
-          </footer>`
-        : nothing}
     </div>`;
   }
 }

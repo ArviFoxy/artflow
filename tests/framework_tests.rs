@@ -1180,7 +1180,9 @@ fn viewer_forces_only_requested_work_and_binds_confirmation_to_frozen_inputs() {
   fs::write(&guide, original).unwrap();
   let (result, _, attempt) = run("paint", Single, confirm).unwrap();
   assert_eq!(result.status, "succeeded");
-  assert!(attempt.is_some());
+  let attempt = attempt.unwrap();
+  assert_eq!(attempt.preparation_run_id.as_ref(), Some(&prep.run_id));
+  assert_eq!(attempt.run_id, result.run_id);
   assert!(run("paint", Single, confirm).is_err());
   assert_eq!(fake.call_count(), 1);
 }

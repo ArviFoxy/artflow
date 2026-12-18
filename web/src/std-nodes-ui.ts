@@ -64,15 +64,16 @@ function readScalar(value: unknown, fallback: Record<string, unknown>): ScalarPa
 function applyStructured(
   ctx: Pick<NodeCardContext, 'pipelineId' | 'node' | 'draft' | 'drafts'>,
   next: unknown,
-  error = ''
+  error = '',
+  invalidInput?: string
 ) {
   const { pipelineId, node, draft, drafts } = ctx;
   if (draft?.source) {
-    drafts.setStructuredValue(pipelineId, node.id, next, error);
+    drafts.setStructuredValue(pipelineId, node.id, next, error, invalidInput);
   } else {
     void drafts
       .ensureLoaded(pipelineId, node.id)
-      .then(() => drafts.setStructuredValue(pipelineId, node.id, next, error));
+      .then(() => drafts.setStructuredValue(pipelineId, node.id, next, error, invalidInput));
   }
 }
 
@@ -123,7 +124,8 @@ function updateInlineColorBar(
   if (isHexColor(validHex)) bar.style.background = validHex;
   if (bar._input) {
     bar._input.disabled = disabled;
-    if (document.activeElement !== bar._input && bar._input.value !== hexText) {
+    bar._input.setAttribute('aria-invalid', String(!isHexColor(hexText)));
+    if (bar._input.value !== hexText) {
       bar._input.value = hexText;
     }
   } else if (bar.firstElementChild) {
@@ -149,7 +151,13 @@ function buildTextLinksInspector(ctx: NodeInspectorContext): HTMLElement {
       const target = ctx.pipe.nodes[ref.node];
       if (!target) continue;
       const btn = document.createElement('button');
-      btn.textContent = `${target.title} \u2197`;
+      btn.textContent = target.title;
+      const arrow = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      arrow.setAttribute('viewBox', '0 0 16 16');
+      arrow.setAttribute('width', '14');
+      arrow.setAttribute('height', '14');
+      arrow.innerHTML = '<path d="M4 12 12 4M4 4h8v8" fill="none" stroke="currentColor" stroke-width="1.5"/>';
+      btn.appendChild(arrow);
       btn.addEventListener('click', () => ctx.selectNode(ref.node));
       links.appendChild(btn);
     }
@@ -189,7 +197,7 @@ export function registerStandardNodeUis() {
     createCardBody: (ctx) => {
       const dial = document.createElement('direction-dial') as DialHost;
       dial.compact = true;
-      dial.editable = !ctx.historical;
+      dial.editable = !ctx.historical && !ctx.draft?.saving;
       dial.angles = readAngles(ctx.draft?.value, ctx.node.params);
       dial._ctx = ctx;
       if (!ctx.historical) void ctx.drafts.ensureLoaded(ctx.pipelineId, ctx.node.id);
@@ -204,12 +212,12 @@ export function registerStandardNodeUis() {
       const dial = el as DialHost;
       dial._ctx = ctx;
       dial.compact = true;
-      dial.editable = !ctx.historical;
+      dial.editable = !ctx.historical && !ctx.draft?.saving;
       dial.angles = readAngles(ctx.draft?.value, ctx.node.params);
     },
     createEditor: (ctx) => {
       const dial = document.createElement('direction-dial') as DialHost;
-      dial.editable = true;
+      dial.editable = !ctx.draft.saving;
       dial.compact = ctx.mode === 'card';
       dial.angles = readAngles(ctx.draft.value, ctx.node.params);
       dial._ctx = ctx;
@@ -223,63 +231,43 @@ export function registerStandardNodeUis() {
     updateEditor: (el, ctx) => {
       const dial = el as DialHost;
       dial._ctx = ctx;
+      dial.editable = !ctx.draft.saving;
       dial.compact = ctx.mode === 'card';
       dial.angles = readAngles(ctx.draft.value, ctx.node.params);
     },
   });
 
   // 2. math.scalar@1 — numeric slider + number input
-  type ScalarHost = ScalarControl & {
-    _ctx?: Pick<NodeCardContext, 'pipelineId' | 'node' | 'draft' | 'drafts'>;
+  type ScalarContext = NodeCardContext | NodeEditorContext;
+  type ScalarHost = ScalarControl & { _ctx?: ScalarContext };
+  const updateScalar = (el: HTMLElement, ctx: ScalarContext) => {
+    const ctrl = el as ScalarHost;
+    ctrl._ctx = ctx;
+    ctrl.invalidInput = ctx.draft?.invalidInput;
+    ctrl.compact = !('mode' in ctx) || ctx.mode === 'card';
+    ctrl.disabled = ('historical' in ctx && ctx.historical) || !!ctx.draft?.saving;
+    ctrl.params = readScalar(ctx.draft?.value, ctx.node.params);
+  };
+  const createScalar = (ctx: ScalarContext) => {
+    const ctrl = document.createElement('scalar-control') as ScalarHost;
+    updateScalar(ctrl, ctx);
+    if ('historical' in ctx && !ctx.historical) void ctx.drafts.ensureLoaded(ctx.pipelineId, ctx.node.id);
+    ctrl.addEventListener('scalar-change', (ev) => {
+      const cur = ctrl._ctx!;
+      const { value, error, raw } = (ev as CustomEvent<{ value: number; error: string; raw: string }>).detail;
+      const base = asObj(cur.draft?.value ?? cur.node.params);
+      if (error) applyStructured(cur, base, error, raw);
+      else applyStructured(cur, { ...base, value });
+    });
+    return ctrl;
   };
   registerNodeUi('math.scalar@1', {
     inlineInspector: true,
     cardSize: ({ node }) => ({ w: 236, h: cardHeaderHeight(node) + 42 }),
-    createCardBody: (ctx) => {
-      const ctrl = document.createElement('scalar-control') as ScalarHost;
-      ctrl.compact = true;
-      ctrl.disabled = ctx.historical || !!ctx.draft?.saving;
-      ctrl.params = readScalar(ctx.draft?.value, ctx.node.params);
-      ctrl._ctx = ctx;
-      if (!ctx.historical) void ctx.drafts.ensureLoaded(ctx.pipelineId, ctx.node.id);
-      ctrl.addEventListener('scalar-change', (ev) => {
-        const cur = ctrl._ctx;
-        if (!cur) return;
-        const nextVal = (ev as CustomEvent<ScalarParams>).detail.value;
-        const base = asObj(cur.draft?.value ?? cur.node.params);
-        applyStructured(cur, { ...base, value: nextVal });
-      });
-      return ctrl;
-    },
-    updateCardBody: (el, ctx) => {
-      const ctrl = el as ScalarHost;
-      ctrl._ctx = ctx;
-      ctrl.compact = true;
-      ctrl.disabled = ctx.historical || !!ctx.draft?.saving;
-      ctrl.params = readScalar(ctx.draft?.value, ctx.node.params);
-    },
-    createEditor: (ctx) => {
-      const ctrl = document.createElement('scalar-control') as ScalarHost;
-      ctrl.compact = ctx.mode === 'card';
-      ctrl.disabled = ctx.draft.saving;
-      ctrl.params = readScalar(ctx.draft.value, ctx.node.params);
-      ctrl._ctx = ctx;
-      ctrl.addEventListener('scalar-change', (ev) => {
-        const cur = ctrl._ctx;
-        if (!cur) return;
-        const nextVal = (ev as CustomEvent<ScalarParams>).detail.value;
-        const base = asObj(cur.draft?.value ?? cur.node.params);
-        applyStructured(cur, { ...base, value: nextVal });
-      });
-      return ctrl;
-    },
-    updateEditor: (el, ctx) => {
-      const ctrl = el as ScalarHost;
-      ctrl._ctx = ctx;
-      ctrl.compact = ctx.mode === 'card';
-      ctrl.disabled = ctx.draft.saving;
-      ctrl.params = readScalar(ctx.draft.value, ctx.node.params);
-    },
+    createCardBody: createScalar,
+    updateCardBody: updateScalar,
+    createEditor: createScalar,
+    updateEditor: updateScalar,
   });
 
   // 3. color.value@1 — inline hex swatch on card, Color Studio in inspector
@@ -288,87 +276,54 @@ export function registerStandardNodeUis() {
     const raw = asObj(val).color ?? fallback.color;
     return typeof raw === 'string' ? raw : '#ffffff';
   };
+  const changeColor = (ctx: NodeCardContext | NodeEditorContext, raw: string) => {
+    const clean = raw.trim().replace(/^#?/, '#').toLowerCase();
+    const base = asObj(ctx.draft?.value ?? ctx.node.params);
+    if (isHexColor(clean)) applyStructured(ctx, { ...base, color: clean });
+    else applyStructured(ctx, base, 'Enter a six-digit hex color', raw);
+  };
+  const updateColor = (el: HTMLElement, ctx: NodeCardContext | NodeEditorContext) => {
+    const hex = extractColorParam(ctx.draft?.value, ctx.node.params);
+    const disabled = ('historical' in ctx && ctx.historical) || !!ctx.draft?.saving;
+    updateInlineColorBar(el, ctx.draft?.invalidInput ?? hex, hex, disabled, raw => changeColor(ctx, raw));
+  };
+  const createColor = (ctx: NodeCardContext | NodeEditorContext) => {
+    const editable = !('historical' in ctx && ctx.historical);
+    if (editable) void ctx.drafts.ensureLoaded(ctx.pipelineId, ctx.node.id);
+    const hex = extractColorParam(ctx.draft?.value, ctx.node.params);
+    const bar = createInlineColorBar(ctx.node.title, hex, editable, raw => changeColor(ctx, raw));
+    updateColor(bar, ctx);
+    return bar;
+  };
+  const updateStudio = (studio: ColorStudioHost, ctx: NodeEditorContext) => {
+    studio._ctx = ctx;
+    studio.initial = ctx.draft.isColor ? String(ctx.draft.source?.value)
+      : extractColorParam(ctx.draft.source?.value, ctx.node.params);
+    studio.current = ctx.draft.isColor ? String(ctx.draft.value)
+      : extractColorParam(ctx.draft.value, ctx.node.params);
+    studio.version = ctx.draft.version;
+    studio.invalidHex = ctx.draft.error ? ctx.draft.invalidInput ?? ctx.draft.draftText : undefined;
+    studio.swatches = ctx.swatches;
+  };
+  const createStudio = (ctx: NodeEditorContext) => {
+    const studio = document.createElement('color-studio') as ColorStudioHost;
+    updateStudio(studio, ctx);
+    studio.addEventListener('picked', (ev) => {
+      const cur = studio._ctx!;
+      const picked = (ev as CustomEvent<string | null>).detail ?? studio.rawHex;
+      if (cur.draft.isColor) cur.drafts.setColor(cur.pipelineId, cur.node.id, picked);
+      else changeColor(cur, picked);
+    });
+    return studio;
+  };
   registerNodeUi('color.value@1', {
     inlineInspector: true,
     wideInspector: true,
     cardSize: ({ node }) => ({ h: cardHeaderHeight(node) + 34 }),
-    createCardBody: (ctx) => {
-      if (!ctx.historical) void ctx.drafts.ensureLoaded(ctx.pipelineId, ctx.node.id);
-      const hex = extractColorParam(ctx.draft?.value, ctx.node.params);
-      const onHex = (raw: string) => {
-        const clean = raw.trim().replace(/^#?/, '#').toLowerCase();
-        const base = asObj(ctx.draft?.value ?? ctx.node.params);
-        if (isHexColor(clean)) {
-          applyStructured(ctx, { ...base, color: clean });
-        } else {
-          applyStructured(ctx, base, 'Enter a six-digit hex color');
-        }
-      };
-      return createInlineColorBar(ctx.node.title, hex, !ctx.historical, onHex);
-    },
-    updateCardBody: (el, ctx) => {
-      const hex = extractColorParam(ctx.draft?.value, ctx.node.params);
-      updateInlineColorBar(el, hex, hex, ctx.historical || !!ctx.draft?.saving, (raw) => {
-        const clean = raw.trim().replace(/^#?/, '#').toLowerCase();
-        const base = asObj(ctx.draft?.value ?? ctx.node.params);
-        if (isHexColor(clean)) {
-          applyStructured(ctx, { ...base, color: clean });
-        } else {
-          applyStructured(ctx, base, 'Enter a six-digit hex color');
-        }
-      });
-    },
-    createEditor: (ctx) => {
-      if (ctx.mode === 'card') {
-        const hex = extractColorParam(ctx.draft.value, ctx.node.params);
-        return createInlineColorBar(ctx.node.title, hex, true, (raw) => {
-          const clean = raw.trim().replace(/^#?/, '#').toLowerCase();
-          const base = asObj(ctx.draft.value);
-          if (isHexColor(clean)) {
-            applyStructured(ctx, { ...base, color: clean });
-          } else {
-            applyStructured(ctx, base, 'Enter a six-digit hex color');
-          }
-        });
-      }
-      const studio = document.createElement('color-studio') as ColorStudioHost;
-      studio.initial = extractColorParam(ctx.draft.source?.value, ctx.node.params);
-      studio.current = extractColorParam(ctx.draft.value, ctx.node.params);
-      studio.swatches = ctx.swatches;
-      studio._ctx = ctx;
-      studio.addEventListener('picked', (ev) => {
-        const cur = studio._ctx;
-        if (!cur) return;
-        const picked = (ev as CustomEvent<string | null>).detail;
-        const base = asObj(cur.draft.value);
-        if (picked) {
-          applyStructured(cur, { ...base, color: picked });
-        } else {
-          applyStructured(cur, base, 'Enter a six-digit hex color');
-        }
-      });
-      return studio;
-    },
-    updateEditor: (el, ctx) => {
-      if (ctx.mode === 'card') {
-        const hex = extractColorParam(ctx.draft.value, ctx.node.params);
-        updateInlineColorBar(el, hex, hex, ctx.draft.saving, (raw) => {
-          const clean = raw.trim().replace(/^#?/, '#').toLowerCase();
-          const base = asObj(ctx.draft.value);
-          if (isHexColor(clean)) {
-            applyStructured(ctx, { ...base, color: clean });
-          } else {
-            applyStructured(ctx, base, 'Enter a six-digit hex color');
-          }
-        });
-        return;
-      }
-      const studio = el as ColorStudioHost;
-      studio._ctx = ctx;
-      studio.initial = extractColorParam(ctx.draft.source?.value, ctx.node.params);
-      studio.current = extractColorParam(ctx.draft.value, ctx.node.params);
-      studio.swatches = ctx.swatches;
-    },
+    createCardBody: createColor,
+    updateCardBody: updateColor,
+    createEditor: ctx => ctx.mode === 'card' ? createColor(ctx) : createStudio(ctx),
+    updateEditor: (el, ctx) => ctx.mode === 'card' ? updateColor(el, ctx) : updateStudio(el as ColorStudioHost, ctx),
   });
 
   // 4. text.value@1 — inline editable text parameter
@@ -439,7 +394,7 @@ export function registerStandardNodeUis() {
       area._ctx = ctx;
       area.disabled = !!ctx.draft?.saving;
       const next = extractTextParam(ctx.draft?.value, ctx.node.params);
-      if (document.activeElement !== area && area.value !== next) {
+      if (area.value !== next) {
         area.value = next;
       }
     },
@@ -472,7 +427,7 @@ export function registerStandardNodeUis() {
       area._ctx = ctx;
       area.disabled = ctx.draft.saving;
       const next = extractTextParam(ctx.draft.value, ctx.node.params);
-      if (document.activeElement !== area && area.value !== next) {
+      if (area.value !== next) {
         area.value = next;
       }
     },
@@ -497,37 +452,16 @@ export function registerStandardNodeUis() {
   registerValueUi('color', {
     wideInspector: true,
     createEditor: (ctx) => {
-      if (ctx.mode === 'card') {
-        const validHex = typeof ctx.draft.value === 'string' ? ctx.draft.value : '#ffffff';
-        return createInlineColorBar(ctx.node.title, ctx.draft.draftText || validHex, true, (raw) =>
-          ctx.drafts.setColor(ctx.pipelineId, ctx.node.id, raw)
-        );
-      }
-      const studio = document.createElement('color-studio') as ColorStudioHost;
-      studio.initial = typeof ctx.draft.source?.value === 'string' ? ctx.draft.source.value : '#ffffff';
-      studio.current = typeof ctx.draft.value === 'string' ? ctx.draft.value : studio.initial;
-      studio.swatches = ctx.swatches;
-      studio._ctx = ctx;
-      studio.addEventListener('picked', (ev) => {
-        const cur = studio._ctx;
-        if (!cur) return;
-        cur.drafts.setColor(cur.pipelineId, cur.node.id, (ev as CustomEvent<string | null>).detail);
-      });
-      return studio;
+      if (ctx.mode !== 'card') return createStudio(ctx);
+      const bar = createInlineColorBar(ctx.node.title, ctx.draft.draftText, true, raw =>
+        ctx.drafts.setColor(ctx.pipelineId, ctx.node.id, raw));
+      updateInlineColorBar(bar, ctx.draft.draftText, String(ctx.draft.value), ctx.draft.saving, bar._onHex!);
+      return bar;
     },
     updateEditor: (el, ctx) => {
-      if (ctx.mode === 'card') {
-        const validHex = typeof ctx.draft.value === 'string' ? ctx.draft.value : '#ffffff';
-        updateInlineColorBar(el, ctx.draft.draftText || validHex, validHex, ctx.draft.saving, (raw) =>
-          ctx.drafts.setColor(ctx.pipelineId, ctx.node.id, raw)
-        );
-        return;
-      }
-      const studio = el as ColorStudioHost;
-      studio._ctx = ctx;
-      studio.initial = typeof ctx.draft.source?.value === 'string' ? ctx.draft.source.value : '#ffffff';
-      studio.current = typeof ctx.draft.value === 'string' ? ctx.draft.value : studio.initial;
-      studio.swatches = ctx.swatches;
+      if (ctx.mode !== 'card') return updateStudio(el as ColorStudioHost, ctx);
+      updateInlineColorBar(el, ctx.draft.draftText, String(ctx.draft.value), ctx.draft.saving, raw =>
+        ctx.drafts.setColor(ctx.pipelineId, ctx.node.id, raw));
     },
   });
 

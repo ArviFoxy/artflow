@@ -302,7 +302,7 @@ export const CARD_FIXTURES: CardFixture[] = [
   {
     id: 'color-swatch-dirty-invalid',
     sheet: 'cards-controls',
-    label: 'Dirty invalid hex with error bar',
+    label: 'Invalid hex draft',
     node: makeNode({
       id: 'color_bad',
       title: 'Invalid Hex Draft',
@@ -436,7 +436,7 @@ export const CARD_FIXTURES: CardFixture[] = [
   {
     id: 'provider-stale',
     sheet: 'cards-status',
-    label: 'Provider stale (amber outline)',
+    label: 'Stale provider render',
     node: makeNode({
       id: 'paint_stale',
       title: 'Paint Badge (Stale)',
@@ -533,7 +533,7 @@ export const CARD_FIXTURES: CardFixture[] = [
   {
     id: 'node-dirty-clean-save',
     sheet: 'cards-status',
-    label: 'Dirty editable card with save bar',
+    label: 'Unsaved text draft',
     node: makeNode({
       id: 'dirty_text',
       title: 'Unsaved Prompt Draft',

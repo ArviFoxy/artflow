@@ -18,6 +18,13 @@ export class ColorStudio extends LitElement {
   protected createRenderRoot(){ return this; }
   @property() initial = '#ffffff';
   @property() current?: string;
+  @property({attribute:false}) version = 0;
+  @property({attribute:false}) invalidHex?: string;
+  @state() private expanded = false;
+  private resize?: ResizeObserver;
+  get rawHex() {
+    return this.querySelector<HTMLInputElement>('.hex-field')?.value ?? '';
+  }
   @property({attribute:false}) swatches: {label:string;hex:string}[]=[];
   @state() private value = '#ffffff';
   @state() private space:Space='oklch';
@@ -37,17 +44,28 @@ export class ColorStudio extends LitElement {
       color:this.value,width:264,handleRadius:9,padding:7,sliderSize:13,margin:24,
       layout:[{component:iro.ui.Wheel,options:{wheelLightness:false}},{component:iro.ui.Slider,options:{sliderType:'value'}}]
     });
+    this.resize = new ResizeObserver(() => this.resizeWheel());
+    this.resize.observe(this);
     this.wheel.on('input:change',(c:iro.Color)=>{
       if(this.syncingWheel)return;
       this.choose(c.hexString,false);
     });
   }
+  disconnectedCallback(){
+    this.resize?.disconnect();
+    super.disconnectedCallback();
+  }
+  private resizeWheel(){
+    const width = getComputedStyle(this.querySelector('.studio')!).getPropertyValue('--wheel-size');
+    this.wheel?.resize(parseInt(width, 10) || 264);
+  }
   protected updated(changed: Map<string, unknown>){
-    if(changed.has('current') && this.current && /^#[\da-f]{6}$/i.test(this.current)){
+    if(changed.has('expanded')) this.resizeWheel();
+    if((changed.has('current') || changed.has('version') || changed.has('invalidHex')) && this.current && /^#[\da-f]{6}$/i.test(this.current)){
       const next = this.current.toLowerCase();
-      if(next !== this.value){
+      if(next !== this.value || changed.has('version') || changed.has('invalidHex')){
         this.value = next;
-        this.invalid = false;
+        this.invalid = this.invalidHex !== undefined;
         const h = new Color(this.value).to('oklch').coords[2];
         if(h!=null && Number.isFinite(h)) this.hue = h;
         if(this.wheel){
@@ -56,7 +74,7 @@ export class ColorStudio extends LitElement {
           this.syncingWheel = false;
         }
         const field = this.querySelector<HTMLInputElement>('.hex-field');
-        if(field && field !== document.activeElement) field.value = this.value;
+        if(field) field.value = this.invalidHex ?? this.value;
       }
     }
   }
@@ -124,9 +142,11 @@ export class ColorStudio extends LitElement {
       ?tone(.16+.08*i,angle)
       :tone(l||.5,(angle+(i-5)*(this.harmony==='Analogous'?8:360/11)+360)%360));
     const ink=(v:string)=>new Color(v).luminance>.31?'#14151b':'white';
-    return html`<div class="studio" style="--chosen:${this.value}">
+    return html`<div class="studio ${this.expanded ? 'expanded' : ''}" style="--chosen:${this.value}">
       <div class="wheel-pane">
         <div class="wheel"></div>
+        <button class="expand-wheel" aria-pressed=${this.expanded}
+          @click=${()=>this.expanded=!this.expanded}>${this.expanded?'Compact wheel':'Expand wheel'}</button>
         <div class="palette">${this.swatches.map(s=>html`<button title=${s.label} aria-label=${s.label}
           style="background:${s.hex}" @click=${()=>this.choose(s.hex)}></button>`)}
           <span>Pipeline colors</span></div>
@@ -137,9 +157,9 @@ export class ColorStudio extends LitElement {
           <span style="background:${this.value};color:${ink(this.value)}">New</span>
         </div>
         <div class="color-tools">
-          <input class="hex-field" aria-label="Hex color" aria-invalid=${this.invalid} .value=${this.value}
+          <input class="hex-field" aria-label="Hex color" aria-invalid=${this.invalid} .value=${this.invalidHex ?? this.value}
             @keydown=${this.onInputKeyDown}
-            @input=${(e:Event)=>this.choose((e.target as HTMLInputElement).value,false)}
+            @input=${(e:Event)=>this.choose((e.target as HTMLInputElement).value)}
             @change=${()=>{if(!this.invalid)this.choose(this.value)}} />
           ${Dropper?html`<button title="Sample screen color" aria-label="Sample screen color" @click=${this.sample}>
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m9 6 9 9m-7-7L3 16l-1 5 5-1 8-8m-3-4 5-5a3 3 0 0 1 4 4l-5 5"/></svg>
@@ -150,7 +170,7 @@ export class ColorStudio extends LitElement {
           </select>
         </div>
         ${this.channels(color)}
-        <div class="harmonies">${['Tones','Analogous','Spectrum'].map(h=>html`<button class=${h===this.harmony?'active':''} @click=${()=>this.harmony=h}>${h}</button>`)}</div>
+        <div class="harmonies">${['Tones','Analogous','Spectrum'].map(h=>html`<button aria-pressed=${h===this.harmony} class=${h===this.harmony?'active':''} @click=${()=>this.harmony=h}>${h}</button>`)}</div>
         <div class="ramp">${tones.map(t=>html`<button title=${t} aria-label=${t} style="background:${t}" @click=${()=>this.choose(t)}></button>`)}</div>
       </div>
     </div>`;

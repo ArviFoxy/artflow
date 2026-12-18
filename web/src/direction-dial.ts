@@ -1,5 +1,5 @@
 import {LitElement, html, svg} from 'lit';
-import {customElement, property} from 'lit/decorators.js';
+import {customElement, property, state} from 'lit/decorators.js';
 import {angleAt, arc, direction, elevationHandle, orbit, project, type Angles} from './direction';
 import './direction.css';
 
@@ -12,9 +12,11 @@ export class DirectionDial extends LitElement {
   @property({attribute:false}) angles: Angles = {azimuth:0, elevation:0};
   @property({type:Boolean, reflect:true}) editable = false;
   @property({type:Boolean, reflect:true}) compact = false;
+  @state() private hint = '';
   private drag?: {axis: keyof Angles; pointer: number};
 
   private change(axis: keyof Angles, value: number) {
+    this.hint = '';
     this.dispatchEvent(new CustomEvent('direction-change', {detail:{...this.angles, [axis]:value}}));
   }
 
@@ -28,7 +30,7 @@ export class DirectionDial extends LitElement {
   }
 
   private move(event: PointerEvent) {
-    if (this.drag?.pointer !== event.pointerId) return;
+    if (!this.editable || this.drag?.pointer !== event.pointerId) return;
     const matrix = (event.currentTarget as SVGSVGElement).getScreenCTM();
     if (!matrix) return;
     const {x,y} = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
@@ -43,7 +45,7 @@ export class DirectionDial extends LitElement {
 
   private handle(axis: keyof Angles, p: {x:number; y:number}) {
     return svg`<g data-axis=${axis} transform="translate(${p.x} ${p.y})">
-      <circle r="13" fill="transparent"/>
+      <circle r="13" fill="transparent" vector-effect="non-scaling-stroke" stroke="transparent" stroke-width="16"/>
       <circle r="8" fill="#111921" stroke="currentColor" stroke-width="2"/>
       <circle r="4.5" fill="currentColor"/>
     </g>`;
@@ -56,7 +58,11 @@ export class DirectionDial extends LitElement {
     const value = this.angles[axis];
     const input = (event: Event) => {
       const field = event.currentTarget as HTMLInputElement;
-      if (Number.isFinite(field.valueAsNumber) && field.validity.valid) this.change(axis, field.valueAsNumber);
+      if (Number.isFinite(field.valueAsNumber) && field.validity.valid) {
+        this.change(axis, field.valueAsNumber);
+      } else {
+        this.hint = `${label} must be between ${min}° and ${max}°.`;
+      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Enter' || e.key === 'Escape') {
@@ -126,6 +132,7 @@ export class DirectionDial extends LitElement {
       </svg>
     </div>
     ${this.editable && !this.compact ? html`
+      <p class="dial-hint" role="status">${this.hint || 'Drag the mint handle to rotate or the violet handle to tilt.'}</p>
       ${axes.map(axis=>this.control(axis))}
       <div class="vector-readout">${['x','y','z'].map(k=>html`<span>${k.toUpperCase()} ${vector[k as keyof typeof vector].toFixed(3)}</span>`)}</div>
     ` : html`<div class="angle-values"><span data-axis="azimuth">Az ${degree(azimuth)}</span>

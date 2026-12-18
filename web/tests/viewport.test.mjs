@@ -117,3 +117,14 @@ test('Two-finger touch pinch zooms the graph around the midpoint', t => {
   assert.equal(view.pointerUp(touch(1, 50, 155, true)), false);
   assert.equal(view.pointerUp(touch(2, 250, 155, true)), false);
 });
+
+test('overview can fit a very large graph below the manual zoom floor', t => {
+  const {view, flush, stage, level} = setup(t);
+  view.setGraph({width: 5000, height: 3000}, true);
+  flush();
+  assert.equal(level.textContent, '10%');
+  assert.equal(stage.style.transform, 'translate(24px, 24px) scale(0.1)');
+  view.zoomCenter(1.2);
+  flush();
+  assert.equal(level.textContent, '12%');
+});

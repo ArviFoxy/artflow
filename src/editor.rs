@@ -373,7 +373,7 @@ pub fn save(project: &LoadedProject, pipeline: &str, id: &str, edit: Edit) -> Re
   let src = source(project, pipeline, id)?;
   if src.revision != edit.revision {
     return Err(fail(
-      "Source changed. Reopen the editor to load the latest version.",
+      "Source changed on disk. Review your draft before reloading.",
     ));
   }
   if src.value == edit.value {

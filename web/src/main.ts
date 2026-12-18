@@ -1,4 +1,6 @@
-import './image-comparison';
+import { backgrounds, panImage, showDimensions } from './image-comparison';
+import './run-history';
+import { draftActions } from './draft-actions';
 import './source-editor';
 import { repeat } from 'lit/directives/repeat.js';
 import { keyed } from 'lit/directives/keyed.js';
@@ -48,6 +50,12 @@ const nodeUiApi: ArtflowNodeUiApi = {
   registerValueUi,
 };
 
+function recordedChange(record?: NodeRunRecord) {
+  return record?.change_reasons.some(reason =>
+    reason.startsWith('changed') || reason.startsWith('upstream changed') || reason === 'NODE CODE CHANGED'
+  ) ?? false;
+}
+
 function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace('#', '');
   if (clean.length !== 6) return `rgba(148,163,184,${alpha})`;
@@ -72,16 +80,19 @@ export class ArtflowApp extends LitElement {
   @state() private selectedNodeId: string | null = null;
   @state() private sidebarTab: 'inspector' | 'history' = 'inspector';
   @state() private sseConnected = false;
-  @state() private runningNodes = new Map<string, string>();
+  @state() private runningNodes = new Map<string, RunTarget>();
   @state() private showHidden = false;
   @state() private layout: ElkLayoutResult | null = null;
   @state() private layoutError: string | null = null;
   private layoutVersion = 0;
 
   private readonly viewport = new GraphViewport();
-  private readonly drafts = new NodeDraftStore(undefined, () => {
-    this.runMessage = 'Saved and committed';
-    void this.loadAll();
+  private readonly drafts = new NodeDraftStore(undefined, (pipeline, id) => {
+    const title = this.project?.pipelines[pipeline]?.nodes[id]?.title ?? id;
+    this.notice = `${title} saved and committed`;
+    clearTimeout(this.noticeTimer);
+    this.noticeTimer = window.setTimeout(() => (this.notice = ''), 3500);
+    this.diskChanged();
   });
   private unsubscribeDrafts?: () => void;
   private uiBundlesReady: Promise<void>;
@@ -94,7 +105,18 @@ export class ArtflowApp extends LitElement {
   @state() private pendingRun: RunTarget | null = null;
   @state() private runMessage = '';
   @state() private syncError = '';
-  @state() private historyView: 'runs' | 'paid' = 'runs';
+  @state() private attemptId = '';
+  @state() private snapshotError = '';
+  @state() private notice = '';
+  @state() private elapsed = 0;
+  private timer?: number;
+  private noticeTimer?: number;
+  private refreshTimer?: number;
+  private submitting = false;
+  private layoutKey = '';
+  private snapshotRequest = 0;
+  private returnFocus?: HTMLElement;
+  private readonly started = new Map<string, number>();
 
   private sse: EventSource | null = null;
   private stale = new Set<string>();
@@ -118,8 +140,32 @@ export class ArtflowApp extends LitElement {
   }
 
   private onKeyDownBound = (e: KeyboardEvent) => {
-    if (e.key === 'Escape' && !e.defaultPrevented) {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || this.querySelector('dialog[open], :popover-open')) return;
+    if (e.key === 'Escape') {
       this.selectNode(null);
+      return;
+    }
+    if (e.composedPath().some(el => el instanceof HTMLElement &&
+      (el.matches('input, select, textarea') || el.isContentEditable))) return;
+    if (e.key === ' ' && (e.target as Element).closest('.sidebar')) return;
+    if (e.key === ' ') {
+      if (!e.repeat) this.viewport.panKey(true);
+      if (!(e.target as Element).closest('button')) e.preventDefault();
+      return;
+    }
+    switch (e.key.toLowerCase()) {
+      case 'f': this.viewport.fit(); break;
+      case '0': this.viewport.zoomCenter(); break;
+      case '+': case '=': this.viewport.zoomCenter(1.18); break;
+      case '-': this.viewport.zoomCenter(1 / 1.18); break;
+      default: return;
+    }
+    e.preventDefault();
+  };
+
+  private releasePan = (e: KeyboardEvent | Event) => {
+    if (!(e instanceof KeyboardEvent) || e.key === ' ') {
+      if (this.viewport.panKey(false)) e.preventDefault();
     }
   };
 
@@ -135,6 +181,8 @@ export class ArtflowApp extends LitElement {
     if (this.hasUpdated) this.viewport.connect(this.querySelector('.canvas-wrap')!);
     this.unsubscribeDrafts = this.drafts.subscribe(() => this.requestUpdate());
     window.addEventListener('keydown', this.onKeyDownBound);
+    window.addEventListener('keyup', this.releasePan);
+    window.addEventListener('blur', this.releasePan);
     window.addEventListener('beforeunload', this.onBeforeUnloadBound);
     this.connectSse();
   }
@@ -144,13 +192,29 @@ export class ArtflowApp extends LitElement {
     this.unsubscribeDrafts?.();
     this.unsubscribeDrafts = undefined;
     window.removeEventListener('keydown', this.onKeyDownBound);
+    window.removeEventListener('keyup', this.releasePan);
+    window.removeEventListener('blur', this.releasePan);
+    clearInterval(this.timer);
+    clearTimeout(this.refreshTimer);
+    clearTimeout(this.noticeTimer);
     window.removeEventListener('beforeunload', this.onBeforeUnloadBound);
     this.sse?.close();
     this.viewport.disconnect();
   }
 
   private diskChanged() {
-    void this.loadAll();
+    // A paid click produces separate preparation, dispatch and watcher events.
+    // Keep the action disabled until the pending receipt and outcome are reconciled.
+    if (this.submitting) return;
+    clearTimeout(this.refreshTimer);
+    this.refreshTimer = window.setTimeout(async () => {
+      const completed = this.pendingRun;
+      await this.loadAll();
+      if (completed) {
+        this.started.delete('pending');
+        this.pendingRun = null;
+      }
+    }, this.project ? 120 : 0);
   }
 
   private async loadAll() {
@@ -184,8 +248,8 @@ export class ArtflowApp extends LitElement {
         ) {
           this.selectedNodeId = null;
         }
-        void this.drafts.reloadCleanDrafts(this.selectedPipeline);
       }
+      void this.drafts.reloadCleanDrafts();
     } catch (err) {
       if (id === this.refreshId) this.syncError = String(err);
       return;
@@ -195,13 +259,9 @@ export class ArtflowApp extends LitElement {
     const runMatch = path.match(/^\/runs\/([^/]+)/);
     if (runMatch && !this.activeRunId) {
       const found = this.runs.find((r) => r.run_id.startsWith(runMatch[1]));
-      if (found) {
-        await this.selectRun(found);
-      }
-    }
-    if (!this.activeRunId && this.runs.length > 0) {
-      this.activeRunId =
-        this.runs.find((r) => r.pipeline_id === this.selectedPipeline)?.run_id ?? null;
+      if (found) return this.selectRun(found);
+      this.snapshot = {};
+      this.snapshotError = 'Could not find this run.';
     }
 
     await this.recomputeLayout();
@@ -234,14 +294,28 @@ export class ArtflowApp extends LitElement {
       const node = pipe.nodes[id];
       sizes[id] = nodeSize(node, this.content(node), !!this.nodePreviewUrl(node, run?.nodes[id]));
     }
+    const geometry = pipe.topo_order.map(id => {
+      const { group, hidden, inputs, outputs } = pipe.nodes[id];
+      return [id, group, hidden, inputs, outputs, sizes[id]];
+    });
+    const key = JSON.stringify([geometry, pipe.edges, pipe.groups, this.showHidden]);
     const ver = ++this.layoutVersion;
+    this.requestUpdate();
+    if (this.layout && key === this.layoutKey) {
+      if (autoFit) this.viewport.fit();
+      return;
+    }
     try {
       const res = await runElkLayout(pipe, sizes, this.showHidden);
       if (ver !== this.layoutVersion) return;
       this.layout = res;
+      this.layoutKey = key;
       this.layoutError = null;
       await this.updateComplete;
-      if (ver === this.layoutVersion && this.isConnected) this.viewport.setGraph(res, autoFit);
+      if (ver === this.layoutVersion && this.isConnected) {
+        this.viewport.select(this.selectedNodeId ? res.nodes[this.selectedNodeId] : undefined);
+        this.viewport.setGraph(res, autoFit);
+      }
     } catch (err) {
       if (ver !== this.layoutVersion) return;
       this.layoutError = String(err);
@@ -255,6 +329,9 @@ export class ArtflowApp extends LitElement {
     es.addEventListener('hello', () => {
       this.sseConnected = true;
       this.runningNodes = new Map();
+      for (const id of this.started.keys()) {
+        if (id !== 'pending') this.started.delete(id);
+      }
       this.diskChanged();
     });
     es.addEventListener('project-changed', () => this.diskChanged());
@@ -276,12 +353,15 @@ export class ArtflowApp extends LitElement {
   }
 
   private handleEvent(ev: StoreEvent) {
-    if (ev.pipeline_id !== this.selectedPipeline) return;
     if (ev.kind === 'node_started' && ev.node_id && ev.run_id) {
-      this.runningNodes = new Map(this.runningNodes).set(ev.run_id, ev.node_id);
+      this.started.set(ev.run_id, Date.now());
+      this.runningNodes = new Map(this.runningNodes).set(ev.run_id, {
+        pipeline_id: ev.pipeline_id, node_id: ev.node_id,
+      });
     } else if (ev.kind === 'node_finished' && ev.run_id) {
       const next = new Map(this.runningNodes);
       next.delete(ev.run_id);
+      this.started.delete(ev.run_id);
       this.runningNodes = next;
     } else if (
       ev.kind === 'run_finished' ||
@@ -292,11 +372,16 @@ export class ArtflowApp extends LitElement {
     ) {
       if (ev.kind === 'run_finished' || ev.kind === 'run_failed') {
         const next = new Map(this.runningNodes);
-        if (ev.run_id) next.delete(ev.run_id);
-        else next.clear();
+        if (ev.run_id) {
+          next.delete(ev.run_id);
+          this.started.delete(ev.run_id);
+        } else {
+          next.clear();
+          this.started.clear();
+        }
         this.runningNodes = next;
       }
-      void this.loadAll();
+      this.diskChanged();
     }
   }
 
@@ -312,7 +397,7 @@ export class ArtflowApp extends LitElement {
   }
 
   private activePipelineGraph(): ResolvedPipeline | null {
-    if (this.snapshot) return this.activeRun()?.graph ?? null;
+    if (this.snapshot) return this.snapshotError ? null : this.activeRun()?.graph ?? null;
     return this.project?.pipelines[this.selectedPipeline] ?? null;
   }
 
@@ -321,22 +406,48 @@ export class ArtflowApp extends LitElement {
     return this.project?.node_previews?.[this.selectedPipeline];
   }
 
-  private async selectRun(run: RunRecord, live = false) {
+  private async selectLive(pipeline = this.selectedPipeline) {
+    this.snapshotRequest++;
+    this.snapshot = null;
+    this.snapshotError = '';
+    this.selectedPipeline = this.project?.pipelines[pipeline]
+      ? pipeline : Object.keys(this.project?.pipelines ?? {})[0] ?? '';
+    this.selectedNodeId = null;
+    this.sidebarTab = 'inspector';
+    this.viewport.select();
+    this.activeRunId = null;
+    this.runMessage = '';
+    this.versionId = '';
     this.layout = null;
+    window.history.replaceState({}, '', '/');
+    await Promise.all([this.drafts.reloadCleanDrafts(this.selectedPipeline), this.recomputeLayout(true)]);
+  }
+
+  private async selectRun(run: RunRecord) {
+    const request = ++this.snapshotRequest;
+    this.layoutVersion++;
+    this.layout = null;
+    this.viewport.select();
     this.activeRunId = run.run_id;
     this.selectedPipeline = run.pipeline_id;
     this.selectedNodeId = null;
     this.versionId = '';
-    window.history.replaceState({}, '', live ? '/' : `/runs/${run.run_id}`);
-    this.snapshot = live ? null : {};
-    if (!live) {
-      const detail = await fetch(`/api/v1/runs/${encodeURIComponent(run.run_id)}`).then((r) =>
-        r.json()
-      );
-      if (this.activeRunId !== run.run_id || !this.snapshot) return;
-      this.snapshot = detail.node_previews ?? {};
+    this.snapshotError = '';
+    window.history.replaceState({}, '', `/runs/${run.run_id}`);
+    this.snapshot = {};
+    this.previews = {};
+    this.stale = new Set();
+    try {
+      const response = await fetch(`/api/v1/runs/${encodeURIComponent(run.run_id)}`);
+      if (!response.ok) throw Error(response.statusText);
+      const detail = await response.json();
+      if (request !== this.snapshotRequest) return;
+      if (detail.run_id !== run.run_id || !detail.node_previews) throw Error('Incomplete snapshot');
+      this.snapshot = detail.node_previews;
+      await this.recomputeLayout(true);
+    } catch {
+      if (request === this.snapshotRequest) this.snapshotError = 'Could not load this run.';
     }
-    await this.recomputeLayout(true);
   }
 
   private nodePreviewUrl(node: ResolvedNode, rec: NodeRunRecord | undefined): string | null {
@@ -356,19 +467,13 @@ export class ArtflowApp extends LitElement {
     return this.activePreviews()?.[node.id];
   }
 
-  private hasDirtyOrSavingLineage(pipe: ResolvedPipeline, nodeId: string): boolean {
+  private lineage(pipe: ResolvedPipeline, nodeId: string) {
     const visited = new Set<string>();
     const stack = [nodeId];
     while (stack.length > 0) {
       const cur = stack.pop()!;
       if (visited.has(cur)) continue;
       visited.add(cur);
-      if (
-        this.drafts.isDirty(this.selectedPipeline, cur) ||
-        this.drafts.isSaving(this.selectedPipeline, cur)
-      ) {
-        return true;
-      }
       const node = pipe.nodes[cur];
       if (!node) continue;
       for (const refs of Object.values(node.bindings)) {
@@ -377,7 +482,16 @@ export class ArtflowApp extends LitElement {
         }
       }
     }
-    return false;
+    const dirty = [...visited].filter(id => this.drafts.isDirty(pipe.id, id));
+    const pins = Object.values(this.project?.lockfiles[pipe.id]?.pins ?? {});
+    const missing = [...visited].filter(id => {
+      if (id === nodeId || pipe.nodes[id]?.execution_class !== 'provider') return false;
+      const current = this.live[id];
+      if (current?.preview_png_sha256 || (this.previews[id] && !this.stale.has(id))) return false;
+      return !pins.some(pin => pin.node === id &&
+        (!current?.request_digest || pin.request_digest === current.request_digest));
+    });
+    return { dirty, missing };
   }
 
   private secretAvailable(node: ResolvedNode): boolean {
@@ -397,32 +511,31 @@ export class ArtflowApp extends LitElement {
           const edgeChanged = sources.some(
             (id) =>
               this.stale.has(id) ||
-              run?.nodes[id]?.change_reasons.some(
-                (reason) => reason.startsWith('changed') || reason.startsWith('upstream changed')
-              )
+              recordedChange(run?.nodes[id])
           );
           const failed = sources.some((id) => run?.nodes[id]?.status === 'failed');
-          const color = failed
-            ? '#ef4444'
-            : edgeChanged
-              ? '#facc15'
-              : socketColor(edge.value_type);
+          const color = failed ? '#ef4444'
+            : edgeChanged ? (this.snapshot ? '#a4acff' : '#81cbea')
+            : socketColor(edge.value_type);
           const isRelated =
             !this.selectedNodeId ||
             members.some(
               (e) => e.from_node === this.selectedNodeId || e.to_node === this.selectedNodeId
             );
-          const strokeWidth = this.selectedNodeId && isRelated ? 3.6 : composed ? 3 : 2;
-          const strokeOpacity = isRelated ? (edgeChanged ? 0.95 : 0.65) : 0.14;
+          const strokeWidth = this.selectedNodeId && isRelated ? 2.5 : composed ? 2 : 1.5;
+          const strokeOpacity = isRelated ? (edgeChanged ? 0.95 : 0.65) : 0.24;
           const dash = composed ? '1 7' : 'none';
-          return svg`<path d="${pathD}" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-opacity="${strokeOpacity}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round">${
-            composed
-              ? svg`<title>Composed via hidden: ${viaHidden.join(' -> ')}</title>`
-              : nothing
-          }</path>
+          const connections = members.map(e =>
+            `${e.from_node}.${e.from_socket} → ${e.to_node}.${e.to_socket}`).join('\n');
+          const description = composed ? `${connections}\nVia hidden nodes · ${viaHidden.join(', ')}` : connections;
+          return svg`<path d="${pathD}" fill="none" stroke="${color}" vector-effect="non-scaling-stroke"
+            stroke-width="${strokeWidth}" stroke-opacity="${strokeOpacity}" stroke-dasharray="${dash}"
+            stroke-linecap="round" stroke-linejoin="round"></path>
+          <path d=${pathD} fill="none" vector-effect="non-scaling-stroke" stroke="transparent"
+            stroke-width="12" pointer-events="stroke" aria-label=${description}><title>${description}</title></path>
           ${[fromPort, toPort].map((p) =>
             p
-              ? svg`<circle cx=${p.x} cy=${p.y} r="6" fill=${color} stroke="#121722" stroke-width="2"/>`
+              ? svg`<circle cx=${p.x} cy=${p.y} r="6" fill=${color} stroke="#121722" stroke-width="2" pointer-events="all"><title>${description}</title></circle>`
               : nothing
           )}`;
         })}
@@ -436,7 +549,8 @@ export class ArtflowApp extends LitElement {
     run: RunRecord | null,
     swatches: ColorSwatch[]
   ) {
-    const running = new Set(this.snapshot ? [] : this.runningNodes.values());
+    const running = new Set(this.snapshot ? [] : [...this.runningNodes.values()]
+      .filter(target => target.pipeline_id === this.selectedPipeline).map(target => target.node_id));
     const historical = this.isHistoricalRun();
     return repeat(
       layout.visibleNodeIds,
@@ -445,7 +559,7 @@ export class ArtflowApp extends LitElement {
         const node = pipe.nodes[id];
         if (!node) return nothing;
         const record = run?.nodes[id];
-        const draft = this.drafts.get(this.selectedPipeline, id);
+        const draft = historical ? undefined : this.drafts.get(this.selectedPipeline, id);
         return html`<graph-node
           .pipelineId=${this.selectedPipeline}
           .node=${node}
@@ -459,6 +573,7 @@ export class ArtflowApp extends LitElement {
           .draftDirty=${!!draft?.dirty}
           .swatches=${swatches}
           .historical=${historical}
+          .changed=${historical && recordedChange(record)}
           .status=${running.has(id) ? 'running' : (record?.status ?? 'idle')}
           .selected=${this.selectedNodeId === id}
           .stale=${this.stale.has(id) && !!this.previews[id]}
@@ -481,9 +596,9 @@ export class ArtflowApp extends LitElement {
 
   private async executeNode(node: ResolvedNode) {
     const pipe = this.activePipelineGraph();
-    if (!pipe || this.pendingRun || this.snapshot || this.hasDirtyOrSavingLineage(pipe, node.id)) {
-      return;
-    }
+    if (!pipe || this.pendingRun || this.snapshot || this.syncError) return;
+    const { dirty, missing } = this.lineage(pipe, node.id);
+    if (dirty.length || missing.length) return;
     const target = { pipeline_id: this.selectedPipeline, node_id: node.id };
     const paid = node.execution_class === 'provider';
     const prompt = this.promptFor(node);
@@ -506,6 +621,10 @@ export class ArtflowApp extends LitElement {
     };
     const selected = () =>
       !this.snapshot && sameNode(target, this.selectedPipeline, this.selectedNodeId ?? '');
+    clearTimeout(this.refreshTimer);
+    this.submitting = true;
+    this.elapsed = 0;
+    this.started.set('pending', Date.now());
     this.pendingRun = target;
     this.runMessage = '';
     try {
@@ -521,43 +640,53 @@ export class ArtflowApp extends LitElement {
     } catch (error) {
       if (selected()) this.runMessage = String(error);
     } finally {
-      this.pendingRun = null;
-      await this.loadAll();
+      this.submitting = false;
+      this.diskChanged();
     }
   }
 
+  private lastAttempt(node: ResolvedNode) {
+    return this.attempts.find(a => a.pipeline_id === this.selectedPipeline && a.node_id === node.id);
+  }
+
   private renderRun(pipe: ResolvedPipeline, node: ResolvedNode) {
-    if (this.isHistoricalRun()) return nothing;
-    const dirtyLineage = this.hasDirtyOrSavingLineage(pipe, node.id);
+    if (this.snapshot) return nothing;
+    const { dirty, missing } = this.lineage(pipe, node.id);
     const paid = node.execution_class === 'provider';
     const hasSecret = this.secretAvailable(node);
-    const running = Array.from(this.runningNodes.values()).includes(node.id);
+    const running = [...this.runningNodes.values()].some(target => sameNode(target, pipe.id, node.id));
     const waiting = sameNode(this.pendingRun, this.selectedPipeline, node.id);
-    const disabled =
-      !!this.syncError ||
-      dirtyLineage ||
-      !!this.pendingRun ||
-      running ||
-      (paid && (!hasSecret || this.promptFor(node) === undefined));
+    const attempt = paid ? this.lastAttempt(node) : undefined;
+    const unknown = attempt?.outcome === 'unknown';
+    const pending = attempt?.outcome === 'dispatched';
+    const prior = !!this.previews[node.id];
+    const noPrompt = paid && this.promptFor(node) === undefined;
+    const disabled = !!this.syncError || dirty.length > 0 || missing.length > 0 || pending ||
+      !!this.pendingRun || running || !hasSecret || noPrompt;
+    const label = !paid ? 'Run node' : unknown ? 'Send another paid request'
+      : !hasSecret ? 'Generate' : `Generate${prior ? ' again' : ''} · 1 paid request`;
     return html`
-      ${dirtyLineage
-        ? html`<p class="billing">Save or discard unsaved changes before running this node.</p>`
-        : paid
-          ? html`<p class="billing">
-              ${!hasSecret
-                ? `Launch with --secret ${node.secret_name ?? 'provider'}=<file> to enable paid runs.`
-                : this.promptFor(node) === undefined
-                  ? 'Prompt unavailable. Check the connected text node.'
-                  : `Each run sends one billable request (${node.uses}).`}
-            </p>`
-          : nothing}
+      ${unknown || pending ? html`<div class="paid-warning" role="alert">
+        <strong>${unknown ? 'Request outcome unknown' : 'Request dispatched'}</strong>
+        <p>The provider may have billed this request. ${unknown
+          ? 'Sending another request may incur a second charge.' : 'Waiting for a confirmed outcome.'}</p>
+        <button @click=${() => this.showHistory(attempt.attempt_id)}>View attempt</button>
+      </div>` : nothing}
+      ${dirty.length ? html`<div class="billing">Save or discard changes to
+        ${dirty.map(id => html`<button class="link" @click=${() => this.jump(pipe.id, id)}>${pipe.nodes[id].title}</button>`)}
+      </div>` : nothing}
+      ${missing.map(id => html`<div class="billing">${pipe.nodes[id].title} needs a paid result.
+        <button class="link" @click=${() => this.jump(pipe.id, id)}>Open upstream provider</button>
+      </div>`)}
+      ${!hasSecret ? html`<p class="billing">Launch with <code>--secret ${node.secret_name ?? 'provider'}=&lt;file&gt;</code></p>`
+        : noPrompt ? html`<p class="billing">Prompt unavailable. Check the connected text node.</p>` : nothing}
       <button class="primary run-node" ?disabled=${disabled} @click=${() => this.executeNode(node)}>
-        Run with all stale dependencies
+        ${label}
       </button>
-      ${running || waiting || this.runMessage
-        ? html`<p role="status">
-            ${running ? 'Running...' : waiting ? 'Preparing...' : this.runMessage}
-          </p>`
+      ${!paid ? html`<p class="run-hint">Refreshes stale or missing inputs.</p>`
+        : prior ? html`<p class="run-hint">Previous samples stay in History.</p>` : nothing}
+      ${!unknown && (running || waiting || this.runMessage)
+        ? html`<p role="status">${running ? 'Running…' : waiting ? 'Preparing…' : this.runMessage}</p>`
         : nothing}
     `;
   }
@@ -576,6 +705,9 @@ export class ArtflowApp extends LitElement {
 
   private selectNode(id: string | null) {
     if (id === this.selectedNodeId && this.sidebarTab === 'inspector') return;
+    if (id) {
+      this.returnFocus = this.querySelector<HTMLElement>(`[data-node="${CSS.escape(id)}"] .node-activate`) ?? undefined;
+    }
     this.selectedNodeId = id;
     this.sidebarTab = 'inspector';
     this.runMessage = '';
@@ -585,8 +717,8 @@ export class ArtflowApp extends LitElement {
       const panel = this.querySelector('.panel-body');
       if (panel) panel.scrollTop = 0;
       if (id) this.transferMobileFocusIfCanvasHidden();
-      const n = id && this.layout?.nodes[id];
-      if (n) this.viewport.reveal(n);
+      this.viewport.select(id ? this.layout?.nodes[id] : undefined);
+      if (!id) this.returnFocus?.focus({ preventScroll: true });
     });
   }
 
@@ -718,15 +850,22 @@ export class ArtflowApp extends LitElement {
 
   private renderVersionDetail(
     node: ResolvedNode,
-    record: NodeRunRecord,
+    version: Version,
     current: string | null,
     bgClass: string,
     bgStyle: string
   ) {
+    const { record } = version;
     if (record.preview_png_sha256) {
+      const currentRecord = this.snapshot ? this.activeRun()?.nodes[node.id] : this.previews[node.id] ?? this.live[node.id];
+      const currentRun = this.runs.find(r => r.pipeline_id === this.selectedPipeline &&
+        currentRecord && r.nodes[node.id] === currentRecord);
       const prior = '/api/v1/blobs/' + record.preview_png_sha256 + '/png';
       return html`<image-comparison
         .heading=${node.title}
+        .beforeDate=${version.run.started_at}
+        .afterDate=${currentRun?.started_at ?? ''}
+        .historical=${!!this.snapshot}
         .beforeUrl=${prior}
         .afterUrl=${current ?? ''}
         .bgClass=${bgClass}
@@ -806,7 +945,7 @@ export class ArtflowApp extends LitElement {
               <path d="m5 3 5 5-5 5" />
             </svg>
           </button>
-          ${open ? this.renderVersionDetail(node, v.record, url, bgClass, bgStyle) : nothing}
+          ${open ? this.renderVersionDetail(node, v, url, bgClass, bgStyle) : nothing}
         </div>`;
       })}
     </section>`;
@@ -830,6 +969,9 @@ export class ArtflowApp extends LitElement {
         : `zoom:${parseInt(this.previewScale, 10)}; image-rendering:pixelated;`;
     return html`
       <div class="section">
+        ${this.snapshot && !rec ? html`<p class="unexecuted-note">Not executed in this run</p>` : nothing}
+        ${this.snapshot && Object.keys(node.params).length && node.execution_class !== 'loader'
+          ? html`<h3>Recorded parameters</h3><pre class="code-block">${JSON.stringify(node.params, null, 2)}</pre>` : nothing}
         ${node.execution_class !== 'provider'
           ? this.renderSource(node, pipe, rec, swatches)
           : nothing}
@@ -837,15 +979,21 @@ export class ArtflowApp extends LitElement {
           ? html`
               <div
                 title=${stale ? 'Last rendered image. Inputs have changed.' : nothing}
-                class="preview-box ${bgClass} ${stale ? 'stale' : ''}"
+                @pointerdown=${panImage}
+                class="preview-box ${this.previewScale === 'fit' ? '' : 'pan'} ${bgClass} ${stale ? 'stale' : ''}"
                 style=${bgStyle}
               >
-                <img src="${previewUrl}" style="${imgStyle}" alt="${node.title}" />
+                <img src="${previewUrl}" style="${imgStyle}" alt="${node.title}" draggable="false" @load=${showDimensions} />
+              </div>
+              <div class="preview-meta">
+                <span class="dimensions"></span>
+                ${stale ? html`<span class="output-badge">Stale render</span>` : nothing}
               </div>
               <div class="preview-controls">
                 ${(['fit', '1x', '2x', '4x', '8x'] as const).map(
                   (s) => html`
                     <button
+                      aria-pressed=${this.previewScale === s}
                       class=${this.previewScale === s ? 'active' : ''}
                       @click=${() => (this.previewScale = s)}
                     >
@@ -854,29 +1002,23 @@ export class ArtflowApp extends LitElement {
                   `
                 )}
                 <span class="spacer"></span>
-                ${(['checker', 'dark', 'light'] as const).map(
-                  (bg) => html`
-                    <button
-                      title="${bg} background"
-                      aria-label="${bg} background"
-                      class="bg-choice bg-${bg} ${this.previewBg === bg ? 'active' : ''}"
-                      @click=${() => (this.previewBg = bg)}
-                    ></button>
-                  `
-                )}
-                ${swatches.length > 0
-                  ? html`<span class="bg-divider"></span>${swatches.map((s) => {
-                      const active =
-                        typeof this.previewBg === 'object' && this.previewBg.node === s.id;
-                      return html`<button
-                        title="${s.label} (${s.hex})"
-                        aria-label="${s.label} background"
-                        class="bg-choice ${active ? 'active' : ''}"
-                        style="background:${s.hex}"
-                        @click=${() => (this.previewBg = { node: s.id })}
-                      ></button>`;
-                    })}`
-                  : nothing}
+                <div class="preview-backgrounds">
+                  ${backgrounds(bgClass, bg => this.previewBg = bg.slice(3) as PreviewBackground)}
+                  ${swatches.length > 0
+                    ? html`<span class="bg-divider"></span>${swatches.map((s) => {
+                        const active =
+                          typeof this.previewBg === 'object' && this.previewBg.node === s.id;
+                        return html`<button
+                          title="${s.label} (${s.hex})"
+                          aria-label="${s.label} background"
+                          aria-pressed=${active}
+                          class="bg-choice ${active ? 'active' : ''}"
+                          style="background:${s.hex}"
+                          @click=${() => (this.previewBg = { node: s.id })}
+                        ></button>`;
+                      })}`
+                    : nothing}
+                </div>
               </div>
             `
           : nothing}
@@ -915,7 +1057,7 @@ ${this.promptFor(node) ?? 'No recorded prompt'}</pre
             </div>
           `
         : nothing}
-      ${rec?.error
+      ${rec?.error && (this.snapshot || (!this.runMessage && this.lastAttempt(node)?.outcome !== 'unknown'))
         ? html`
             <div class="section" style="border-color:var(--err);">
               <h3>Error</h3>
@@ -941,93 +1083,63 @@ ${JSON.stringify(
     `;
   }
 
-  private renderHistory() {
-    const pins = this.project?.lockfiles[this.selectedPipeline]?.pins ?? {};
-    const pinnedAttemptIds = new Set(Object.values(pins).map((p) => p.attempt_id));
+  private showHistory(attemptId = '') {
+    this.viewport.select();
+    this.attemptId = attemptId;
+    this.selectedNodeId = null;
+    this.sidebarTab = 'history';
+    this.returnFocus = this.querySelector<HTMLElement>('.history-toggle') ?? undefined;
+    void this.updateComplete.then(() => {
+      if (!attemptId) this.querySelector<HTMLElement>('.history-tabs button')?.focus();
+    });
+  }
 
-    return html`
-      <div class="history-tabs">
-        <button
-          class=${this.historyView === 'runs' ? 'active' : ''}
-          @click=${() => (this.historyView = 'runs')}
-        >
-          Runs
-        </button>
-        <button
-          class=${this.historyView === 'paid' ? 'active' : ''}
-          @click=${() => (this.historyView = 'paid')}
-        >
-          Paid attempts
-        </button>
-      </div>
-      ${this.historyView === 'runs'
-        ? html`<div>
-            ${this.runs.length === 0
-              ? html`<div style="color:var(--muted);">
-                  No runs recorded yet. Run <code>artflow build</code>.
-                </div>`
-              : this.runs.map(
-                  (r) => html`
-                    <button
-                      class="run-item ${this.activeRunId === r.run_id ? 'active' : ''}"
-                      @click=${() => this.selectRun(r)}
-                    >
-                      <div class="run-item-row">
-                        <strong
-                          >${r.graph.nodes[
-                            r.graph.targets[r.target]?.node ?? r.target.replace(/^node:/, '')
-                          ]?.title ?? r.target}</strong
-                        >
-                        <span class="status-chip ${r.status}">${r.status}</span>
-                      </div>
-                      <div class="run-meta">${new Date(r.started_at).toLocaleString()}</div>
-                    </button>
-                  `
-                )}
-          </div>`
-        : html`<div>
-            ${this.attempts.length === 0
-              ? html`<div style="color:var(--muted);">No paid dispatches archived.</div>`
-              : this.attempts.map(
-                  (a) => html`
-                    <div class="run-item">
-                      <div class="run-item-row">
-                        <strong>${a.target}</strong>
-                        <span>
-                          ${pinnedAttemptIds.has(a.attempt_id)
-                            ? html`<span class="status-chip pinned_replay">PINNED</span>`
-                            : nothing}
-                          <span
-                            class="status-chip ${a.outcome === 'succeeded'
-                              ? 'succeeded'
-                              : 'blocked'}"
-                          >
-                            ${a.outcome}
-                          </span>
-                        </span>
-                      </div>
-                      <div class="run-meta">
-                        ${new Date(a.dispatched_at).toLocaleString()} / ${a.model}
-                      </div>
-                      ${a.output_png_sha256
-                        ? html`
-                            <div class="node-thumb-wrap" style="margin:6px 0 0; height:96px;">
-                              <img
-                                class="node-thumb"
-                                src="/api/v1/blobs/${a.output_png_sha256}/png"
-                                alt="${a.target}"
-                              />
-                            </div>
-                          `
-                        : nothing}
-                      ${a.error
-                        ? html`<div class="run-meta" style="color:#fca5a5;">${a.error}</div>`
-                        : nothing}
-                    </div>
-                  `
-                )}
-          </div>`}
-    `;
+  private async jump(pipeline: string, id: string) {
+    this.querySelector<HTMLElement>('#drafts:popover-open')?.hidePopover();
+    if (this.snapshot || pipeline !== this.selectedPipeline) await this.selectLive(pipeline);
+    if (this.activePipelineGraph()?.nodes[id]?.hidden && !this.showHidden) {
+      this.showHidden = true;
+      await this.recomputeLayout();
+    }
+    this.selectNode(id);
+  }
+
+  private renderDrafts() {
+    const drafts = this.drafts.dirtyNodesFor();
+    if (!drafts.length) return nothing;
+    const count = `${drafts.length} unsaved ${drafts.length === 1 ? 'draft' : 'drafts'}`;
+    return html`<button class="draft-toggle" popovertarget="drafts" aria-label=${count}>
+      <i></i>${drafts.length}<span><em>unsaved </em>${drafts.length === 1 ? 'draft' : 'drafts'}</span>
+    </button>
+    <div id="drafts" popover>
+      <strong>${count}${this.snapshot ? ' in live pipelines' : ''}</strong>
+      ${repeat(drafts, d => d.key, d => {
+        const node = this.project?.pipelines[d.pipelineId]?.nodes[d.nodeId];
+        return html`<section>
+          <div class="run-item-row">
+            <strong>${node?.title ?? d.nodeId}</strong>
+            <span class="status-chip">${d.disk ? 'Conflict' : d.error ? 'Invalid' : 'Modified'}</span>
+          </div>
+          <div class="run-meta">${d.pipelineId !== this.selectedPipeline ? `Other pipeline · ${d.pipelineId} / ` : ''}${d.source?.file}</div>
+          ${draftActions(this.drafts, d, html`<button class="link jump" ?disabled=${!node}
+            @click=${() => this.jump(d.pipelineId, d.nodeId)}>${this.snapshot ? 'Jump to live' : 'Jump'}</button>`)}
+        </section>`;
+      })}
+    </div>`;
+  }
+
+  protected updated() {
+    const start = this.started.get('pending') ?? this.started.values().next().value;
+    if (start !== undefined && !this.timer) {
+      this.timer = window.setInterval(() => {
+        const time = this.started.get('pending') ?? this.started.values().next().value;
+        if (time !== undefined) this.elapsed = Math.floor((Date.now() - time) / 1000);
+      }, 1000);
+    } else if (start === undefined && this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+      this.elapsed = 0;
+    }
   }
 
   render() {
@@ -1050,7 +1162,10 @@ ${JSON.stringify(
         (selected.execution_class === 'loader' &&
           selectedContent?.kind === 'color' &&
           !!getValueUi('color')?.wideInspector));
-    const dirtyCount = this.drafts.dirtyNodesFor(this.selectedPipeline).length;
+    const draft = !historical && selected
+      ? this.drafts.get(this.selectedPipeline, selected.id)
+      : undefined;
+    const running = this.pendingRun ?? this.runningNodes.values().next().value;
 
     return html`
       <div class="app">
@@ -1063,15 +1178,7 @@ ${JSON.stringify(
                   aria-label="Pipeline"
                   .value=${this.selectedPipeline}
                   @change=${(e: Event) => {
-                    this.runningNodes = new Map();
-                    this.runMessage = '';
-                    this.selectedPipeline = (e.target as HTMLSelectElement).value;
-                    const match = this.runs.find((r) => r.pipeline_id === this.selectedPipeline);
-                    this.activeRunId = match?.run_id ?? null;
-                    this.snapshot = null;
-                    window.history.replaceState({}, '', '/');
-                    this.selectedNodeId = null;
-                    void this.recomputeLayout(true);
+                    void this.selectLive((e.target as HTMLSelectElement).value);
                   }}
                 >
                   ${Object.keys(this.project.pipelines).map(
@@ -1080,22 +1187,6 @@ ${JSON.stringify(
                 </select>
               `
             : nothing}
-          ${historical
-            ? html`
-                <span class="pill historical"
-                  >Viewing ${new Date(run!.started_at).toLocaleString()}</span
-                >
-                <button
-                  @click=${() => {
-                    const latest = this.runs.find((r) => r.pipeline_id === this.selectedPipeline);
-                    if (latest) void this.selectRun(latest, true);
-                  }}
-                >
-                  Back to live
-                </button>
-              `
-            : nothing}
-
           <span class="spacer"></span>
 
           ${(() => {
@@ -1105,6 +1196,7 @@ ${JSON.stringify(
             if (hiddenCount === 0) return nothing;
             return html`
               <button
+                aria-pressed=${this.showHidden}
                 class="eye-toggle ${this.showHidden ? 'active' : ''}"
                 title="${this.showHidden ? 'Hide hidden nodes' : 'Show hidden nodes'}"
                 @click=${() => {
@@ -1156,25 +1248,9 @@ ${JSON.stringify(
               </button>
             `;
           })()}
-          ${this.syncError
-            ? html`<span class="sync-warning" role="alert" title=${this.syncError}
-                >${this.syncError}</span
-              >`
-            : dirtyCount > 0
-              ? html`<span class="sync-warning" role="status"
-                  >${dirtyCount} unsaved ${dirtyCount === 1 ? 'draft' : 'drafts'}</span
-                >`
-              : nothing}
-          ${!this.sseConnected ? html`<span>Reconnecting...</span>` : nothing}
-          <button
-            @click=${() => {
-              this.selectedNodeId = null;
-              this.sidebarTab = this.sidebarTab === 'history' ? 'inspector' : 'history';
-              if (this.sidebarTab === 'history') {
-                void this.updateComplete.then(() => this.transferMobileFocusIfCanvasHidden());
-              }
-            }}
-          >
+          ${this.renderDrafts()}
+          <button class="history-toggle" aria-label="History" aria-pressed=${this.sidebarTab === 'history'}
+            @click=${() => this.sidebarTab === 'history' ? this.selectNode(null) : this.showHistory()}>
             <svg
               width="16"
               height="16"
@@ -1184,9 +1260,23 @@ ${JSON.stringify(
               stroke-width="1.7"
             >
               <path d="M3 11a9 9 0 1 1 2 7M3 4v7h6m3-5v6l4 2" /></svg
-            >History
+            ><span>History</span>
           </button>
         </header>
+        <div class="context">
+          ${historical ? html`<div class="historical">
+            <span>${this.snapshotError || (run ? `Snapshot · ${new Date(run.started_at).toLocaleString()}` : 'Snapshot unavailable')}</span>
+            ${this.snapshotError ? html`<button @click=${() => run ? this.selectRun(run) : this.loadAll()}>Retry</button>` : nothing}
+            <button @click=${() => this.selectLive()}>Back to live</button>
+          </div>` : nothing}
+          ${running ? html`<button class="run-progress" title="Jump to running node" @click=${() => this.jump(running.pipeline_id, running.node_id)}>
+            Running ${this.project?.pipelines[running.pipeline_id]?.nodes[running.node_id]?.title ?? running.node_id} · ${this.elapsed}s
+          </button>` : nothing}
+          ${this.syncError || !this.sseConnected ? html`<div class="sync-warning" role="alert">
+            ${this.syncError || 'Reconnecting…'}
+          </div>` : nothing}
+          ${this.notice ? html`<div class="notice" role="status">${this.notice}</div>` : nothing}
+        </div>
 
         <div
           class="workspace ${studio ? 'with-studio' : ''} ${this.selectedNodeId ||
@@ -1196,7 +1286,12 @@ ${JSON.stringify(
         >
           <div
             class="canvas-wrap"
-            @pointerdown=${this.viewport.pointerDown}
+            @focusin=${(e: FocusEvent) => {
+              const target = e.target as HTMLElement;
+              const id = target.closest<HTMLElement>('.node-card')?.dataset.node;
+              const rect = id && this.layout?.nodes[id];
+              if (rect && target.matches(':focus-visible')) this.viewport.reveal(rect);
+            }}
             @pointermove=${this.viewport.pointerMove}
             @pointerup=${(event: PointerEvent) => {
               if (this.viewport.pointerUp(event)) this.selectNode(null);
@@ -1224,7 +1319,7 @@ ${JSON.stringify(
                   `
                 : nothing}
             </div>
-            ${pipe && layout
+            ${(pipe && layout) || this.snapshotError
               ? nothing
               : this.layoutError
                 ? html`<div style="padding:32px; color:#fca5a5;">
@@ -1264,19 +1359,35 @@ ${JSON.stringify(
               >
                 +
               </button>
+              ${selected ? html`<button class="focus-selected" title="Focus selected" aria-label="Focus selected"
+                @click=${this.viewport.focusSelected}>
+                <svg width="16" height="16" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.6" fill="none">
+                  <circle cx="10" cy="10" r="6"/><path d="M10 0v6m0 8v6M0 10h6m8 0h6"/>
+                </svg>
+              </button>` : nothing}
             </div>
           </div>
 
           <aside class="sidebar">
             <div class="panel-top">
               <strong>${this.sidebarTab === 'history' ? 'History' : selected && selected.title}</strong>
-              <button aria-label="Close panel" @click=${() => this.selectNode(null)}>&times;</button>
+              <button aria-label="Close panel" @click=${() => this.selectNode(null)}>
+                <span>Back to graph</span>
+                <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.6">
+                  <path d="M3 3l10 10M13 3 3 13"/>
+                </svg>
+              </button>
             </div>
             <div class="panel-body">
               ${this.sidebarTab === 'inspector'
                 ? this.renderInspector(pipe, run, swatches)
-                : this.renderHistory()}
+                : html`<run-history .project=${this.project} .pipeline=${this.selectedPipeline}
+                    .runs=${this.runs} .attempts=${this.attempts} .activeId=${this.activeRunId}
+                    .historical=${historical} .attemptId=${this.attemptId}
+                    @view-run=${(e: CustomEvent<RunRecord>) => this.selectRun(e.detail)}
+                  ></run-history>`}
             </div>
+            ${draft?.dirty ? html`<footer class="save-footer">${draftActions(this.drafts, draft)}</footer>` : nothing}
           </aside>
         </div>
       </div>

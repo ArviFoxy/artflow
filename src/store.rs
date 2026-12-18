@@ -123,6 +123,8 @@ pub enum AttemptOutcome {
 pub struct AttemptRecord {
   pub attempt_id: String,
   pub prep_id: String,
+  #[serde(default)]
+  pub preparation_run_id: Option<String>,
   pub project_id: String,
   pub pipeline_id: String,
   pub target: String,
@@ -511,6 +513,18 @@ impl Store {
     }
     out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     Ok(out)
+  }
+
+  /// Earlier attempts only stored the receipt ID. Resolve its run without
+  /// guessing from similar prompts or dispatch timestamps.
+  pub(crate) fn preparation_run_id(&self, attempt: &AttemptRecord) -> Option<String> {
+    let id = &attempt.prep_id;
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+      return None;
+    }
+    let path = self.root.join("preps/consumed").join(format!("{id}.json"));
+    let prep: PrepRecord = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    (prep.prep_id == *id && prep.pipeline_id == attempt.pipeline_id).then_some(prep.run_id)
   }
 
   /// Atomically consumes an open preparation by renaming it into `preps/consumed/`.

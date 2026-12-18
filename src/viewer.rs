@@ -560,7 +560,14 @@ async fn api_attempts(
   Query(q): Query<PipelineQuery>,
 ) -> Response {
   match state.store.list_attempts(q.pipeline.as_deref()) {
-    Ok(attempts) => axum::Json(json!({ "attempts": attempts })).into_response(),
+    Ok(mut attempts) => {
+      for attempt in &mut attempts {
+        if attempt.preparation_run_id.is_none() {
+          attempt.preparation_run_id = state.store.preparation_run_id(attempt);
+        }
+      }
+      axum::Json(json!({ "attempts": attempts })).into_response()
+    }
     Err(e) => (
       StatusCode::INTERNAL_SERVER_ERROR,
       axum::Json(json!({ "error": e.to_string() })),
