@@ -185,7 +185,7 @@ export class NodeDraftStore {
         state.source = src;
         state.isColor = !src.text && isHexColor(src.value);
         state.value = src.value;
-        const text = state.isColor || src.text ? String(src.value) : stringify(src.value);
+        const text = state.isColor || src.text ? String(src.value) : stringify(src.value).trimEnd();
         state.initialText = text;
         state.draftText = text;
         state.error = '';
@@ -270,7 +270,7 @@ export class NodeDraftStore {
     if (!state || !state.source || state.saving) return;
     state.editSeq++;
     state.value = nextValue;
-    state.draftText = state.isColor || state.source.text ? String(nextValue) : stringify(nextValue);
+    state.draftText = state.isColor || state.source.text ? String(nextValue) : stringify(nextValue).trimEnd();
     state.error = error;
     state.message = '';
     this.recomputeDirty(state);

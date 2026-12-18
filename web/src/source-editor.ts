@@ -153,6 +153,7 @@ export class SourceEditor extends LitElement {
       return html`<div class="swatch-bar" style="background:${p.hex}"><span>${p.hex}</span></div>`;
     }
     if (p.kind === 'text' || p.kind === 'yaml') {
+      if (!p.text.trim()) return html`<div class="empty-text">Empty</div>`;
       return html`<pre class="node-content ${p.kind}">${p.text}</pre>`;
     }
     return nothing;
@@ -205,6 +206,7 @@ export class SourceEditor extends LitElement {
           <textarea
             class="card-inline-text"
             aria-label=${this.node.title}
+            placeholder="Empty"
             .value=${draft.draftText}
             @wheel=${stopScrollableWheel}
             @keydown=${stopEditorKeys}
@@ -246,6 +248,7 @@ export class SourceEditor extends LitElement {
           : src.text
             ? html`<textarea
                 aria-label=${this.node.title}
+                placeholder="Empty"
                 .value=${draft.draftText}
                 @keydown=${stopEditorKeys}
                 @input=${(e: Event) =>
