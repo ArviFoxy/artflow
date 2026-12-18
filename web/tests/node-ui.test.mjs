@@ -2,13 +2,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { isNodeEditable, NodeDraftStore } from '../src/drafts.ts';
 import {
+  cardHeaderHeight,
   clearNodeUiRegistry,
   getNodeUi,
   getValueUi,
+  nodeSize,
   pipelineColors,
   registerNodeUi,
   registerValueUi,
   resolvePreviewBg,
+  textBodyHeight,
 } from '../src/node-ui.ts';
 
 function makeNode(overrides = {}) {
@@ -238,4 +241,68 @@ test('pipelineColors reflects live unsaved color drafts for preview background s
     cls: '',
     style: 'background:#22cc88',
   });
+});
+
+test('nodeSize reserves full inline-editor height for empty text loaders and multi-line YAML', () => {
+  clearNodeUiRegistry();
+  const emptyLoader = makeNode({
+    uses: 'core.load_text@1',
+    execution_class: 'loader',
+    outputs: [{ name: 'text', value_type: 'text', optional: false }],
+  });
+  const emptySize = nodeSize(emptyLoader, { kind: 'text', text: '' }, false);
+  assert.equal(emptySize.w, 300);
+  assert.equal(emptySize.h, cardHeaderHeight(emptyLoader) + textBodyHeight('', true));
+  assert.ok(emptySize.h >= 120, 'empty editable text card must fit a compact inline textarea');
+
+  // Even if preview content is missing, a text loader still reserves editable card dimensions.
+  assert.deepEqual(nodeSize(emptyLoader, undefined, false), emptySize);
+
+  // Short vs long editable text scales smoothly up to the capped scrollable height.
+  const shortSize = nodeSize(emptyLoader, { kind: 'text', text: 'Make it energized.' }, false);
+  const longText = Array.from({ length: 15 }, (_, i) => `Line ${i} of a long prompt`).join('\n');
+  const longSize = nodeSize(emptyLoader, { kind: 'text', text: longText }, false);
+  assert.equal(shortSize.h, emptySize.h);
+  assert.ok(longSize.h > shortSize.h);
+  assert.equal(longSize.h, cardHeaderHeight(emptyLoader) + 168);
+
+  // Read-only empty computed text stays compact.
+  const emptyComputed = makeNode({
+    uses: 'text.format@1',
+    execution_class: 'local',
+    outputs: [{ name: 'text', value_type: 'text', optional: false }],
+  });
+  assert.equal(
+    nodeSize(emptyComputed, { kind: 'text', text: '' }, false).h,
+    cardHeaderHeight(emptyComputed) + 36
+  );
+
+  // YAML loader ignores trailing newlines and reserves height for every line up to 10.
+  const yamlLoader = makeNode({
+    uses: 'core.load_yaml@1',
+    execution_class: 'loader',
+    outputs: [{ name: 'params', value_type: 'params', optional: false }],
+  });
+  const twoLine = nodeSize(yamlLoader, { kind: 'yaml', text: 'a: 1\nb: 2\n' }, false);
+  const threeLine = nodeSize(yamlLoader, { kind: 'yaml', text: 'a: 1\nb: 2\nc: 3\n' }, false);
+  assert.equal(threeLine.h - twoLine.h, 18);
+  assert.equal(twoLine.h, cardHeaderHeight(yamlLoader) + 2 * 18 + 26);
+});
+
+test('NodeDraftStore trims trailing YAML newlines to avoid phantom lines in inline editors', async () => {
+  const store = new NodeDraftStore({
+    async read() {
+      return {
+        file: 'forms.yml',
+        revision: 'r1',
+        text: false,
+        value: { resolution: 512, yaw: 0 },
+      };
+    },
+    async save() {},
+  });
+  await store.ensureLoaded('p', 'forms_camera');
+  const draft = store.get('p', 'forms_camera');
+  assert.equal(draft.draftText, 'resolution: 512\nyaw: 0');
+  assert.equal(draft.dirty, false);
 });

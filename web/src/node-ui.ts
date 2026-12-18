@@ -122,6 +122,72 @@ export function clearNodeUiRegistry() {
   valueUis.clear();
 }
 
+/** Height of the card header + socket rows shared by ELK and the DOM. */
+export function cardHeaderHeight(node: ResolvedNode): number {
+  const rows = Math.max(node.inputs.length, node.outputs.length, 1);
+  return 38 + rows * 19;
+}
+
+/** Reserved body height for text previews and inline text editors inside a 300px card. */
+export function textBodyHeight(text: string, editable: boolean): number {
+  const trimmed = text.trim();
+  if (!trimmed) return editable ? 68 : 36;
+  let lines = 0;
+  for (const line of trimmed.split('\n')) {
+    lines += Math.max(1, Math.ceil(line.length / 34));
+  }
+  const minLines = editable ? 2 : 1;
+  const clamped = Math.min(Math.max(lines, minLines), 7);
+  return clamped * 20 + 28;
+}
+
+/** Reserve the same space for each card part in ELK and in the DOM. */
+export function nodeSize(
+  node: ResolvedNode,
+  content: ContentPreview | undefined,
+  hasImage: boolean
+): NodeSize {
+  const isImageLoader =
+    node.execution_class === 'loader' &&
+    node.outputs.some((o) => o.value_type === 'image');
+  const isTextLoader =
+    node.execution_class === 'loader' &&
+    node.outputs.some((o) => o.value_type === 'text');
+  const isYamlLoader =
+    node.execution_class === 'loader' &&
+    node.outputs.some((o) => o.value_type === 'params');
+  const isText = content?.kind === 'text' || content?.kind === 'error' || isTextLoader;
+  const editableText =
+    node.execution_class === 'loader' && node.outputs[0]?.value_type === 'text';
+  const defaultW = isImageLoader ? 172 : isText ? 300 : 220;
+  const defaultThumbH = !hasImage ? 0 : isImageLoader ? 106 : 150;
+  let defaultH = cardHeaderHeight(node);
+  if (hasImage) defaultH += defaultThumbH + 8;
+  if (content?.kind === 'color') defaultH += 34;
+  if (content?.kind === 'scalar') defaultH += 42;
+  if (content?.kind === 'asset') defaultH += 38;
+  if (isText) {
+    const raw = content?.kind === 'text' || content?.kind === 'error' ? content.text : '';
+    defaultH += textBodyHeight(raw, editableText);
+  }
+  if (content?.kind === 'yaml') {
+    const lines = Math.max(1, Math.min(content.text.trimEnd().split('\n').length, 10));
+    defaultH += lines * 18 + 26;
+  } else if (isYamlLoader && !content) {
+    defaultH += 2 * 18 + 26;
+  }
+  if (node.execution_class === 'provider') defaultH += 36;
+
+  const defaultSize: NodeSize = { w: defaultW, h: defaultH, thumbH: defaultThumbH };
+  const override = getNodeUi(node)?.cardSize?.({ node, content, hasImage, defaultSize });
+  if (!override) return defaultSize;
+
+  const w = override.w ?? defaultSize.w;
+  const thumbH = override.thumbH ?? defaultSize.thumbH;
+  const h = override.h ?? defaultSize.h + (hasImage ? thumbH - defaultSize.thumbH : 0);
+  return { w, h, thumbH };
+}
+
 function draftHexOverride(draft?: NodeDraftState): string | null {
   if (!draft?.dirty) return null;
   if (typeof draft.value === 'string' && /^#[0-9a-f]{6}$/i.test(draft.value)) {

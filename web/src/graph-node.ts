@@ -1,7 +1,7 @@
 import { LitElement, html, nothing } from 'lit';
 import { customElement, property } from 'lit/decorators.js';
 import { classMap } from 'lit/directives/class-map.js';
-import type { NodeSize, PositionedNode } from './layout';
+import type { PositionedNode } from './layout';
 import type {
   ColorSwatch,
   ContentPreview,
@@ -10,8 +10,10 @@ import type {
   SocketSpec,
 } from './types';
 import { isNodeEditable, type NodeDraftState, type NodeDraftStore } from './drafts';
-import { getNodeUi, type NodeCardContext } from './node-ui';
+import { getNodeUi, nodeSize, type NodeCardContext } from './node-ui';
 import './source-editor';
+
+export { nodeSize };
 
 export function socketColor(vt: unknown): string {
   if (vt === 'image') return '#38bdf8';
@@ -30,40 +32,6 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-/** Reserve the same space for each card part in ELK and in the DOM. */
-export function nodeSize(
-  node: ResolvedNode,
-  content: ContentPreview | undefined,
-  hasImage: boolean
-): NodeSize {
-  const isImageLoader =
-    node.execution_class === 'loader' &&
-    node.outputs.some((o) => o.value_type === 'image');
-  const text = content?.kind === 'text' || content?.kind === 'error';
-  const defaultW = isImageLoader ? 172 : text ? 300 : 220;
-  const defaultThumbH = !hasImage ? 0 : isImageLoader ? 106 : 150;
-  const rows = Math.max(node.inputs.length, node.outputs.length, 1);
-  let defaultH = 38 + rows * 19;
-  if (hasImage) defaultH += defaultThumbH + 8;
-  if (content?.kind === 'color') defaultH += 34;
-  if (content?.kind === 'scalar') defaultH += 42;
-  if (content?.kind === 'asset') defaultH += 38;
-  if (text) defaultH += content.text.trim() ? 168 : 36;
-  if (content?.kind === 'yaml') {
-    defaultH += Math.min(content.text.split('\n').length, 10) * 19 + 16;
-  }
-  if (node.execution_class === 'provider') defaultH += 36;
-
-  const defaultSize: NodeSize = { w: defaultW, h: defaultH, thumbH: defaultThumbH };
-  const override = getNodeUi(node)?.cardSize?.({ node, content, hasImage, defaultSize });
-  if (!override) return defaultSize;
-
-  const w = override.w ?? defaultSize.w;
-  const thumbH = override.thumbH ?? defaultSize.thumbH;
-  const h = override.h ?? defaultSize.h + (hasImage ? thumbH - defaultSize.thumbH : 0);
-  return { w, h, thumbH };
 }
 
 // Light DOM keeps the graph and inspector on the same theme and socket geometry.

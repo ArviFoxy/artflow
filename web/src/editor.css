@@ -6,6 +6,7 @@
 .edit-body textarea,.yaml-editor .cm-editor {display:block;width:100%;height:min(47vh,450px);border-radius:10px;
   min-height:200px;outline:none;color:#e0e6ed;background:#13161c;border:0}
 .edit-body textarea {font:15px/1.7 "Segoe UI",sans-serif;padding:14px 16px;resize:vertical}
+.edit-body textarea::placeholder {color:#a1acbc;font-style:italic;opacity:.65}
 .yaml-editor .cm-editor {display:flex;font-size:15px}
 .yaml-editor .cm-scroller {overflow:auto}
 .yaml-editor .cm-content {padding:18px 0;line-height:1.6}

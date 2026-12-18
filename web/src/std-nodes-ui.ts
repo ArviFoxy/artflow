@@ -7,8 +7,10 @@ import type { ScalarControl, ScalarParams } from './scalar-control';
 import type { ColorStudio } from './color-studio';
 import { isHexColor } from './drafts';
 import {
+  cardHeaderHeight,
   registerNodeUi,
   registerValueUi,
+  textBodyHeight,
   type NodeCardContext,
   type NodeEditorContext,
   type NodeInspectorContext,
@@ -183,7 +185,7 @@ export function registerStandardNodeUis() {
   type DialHost = DirectionDial & { _ctx?: Pick<NodeCardContext, 'pipelineId' | 'node' | 'draft' | 'drafts'> };
   registerNodeUi('math.direction3@1', {
     inlineInspector: true,
-    cardSize: ({ defaultSize }) => ({ w: 256, h: defaultSize.h + 210 }),
+    cardSize: ({ node }) => ({ w: 256, h: cardHeaderHeight(node) + 210 }),
     createCardBody: (ctx) => {
       const dial = document.createElement('direction-dial') as DialHost;
       dial.compact = true;
@@ -232,7 +234,7 @@ export function registerStandardNodeUis() {
   };
   registerNodeUi('math.scalar@1', {
     inlineInspector: true,
-    cardSize: () => ({ w: 236 }),
+    cardSize: ({ node }) => ({ w: 236, h: cardHeaderHeight(node) + 42 }),
     createCardBody: (ctx) => {
       const ctrl = document.createElement('scalar-control') as ScalarHost;
       ctrl.compact = true;
@@ -289,6 +291,7 @@ export function registerStandardNodeUis() {
   registerNodeUi('color.value@1', {
     inlineInspector: true,
     wideInspector: true,
+    cardSize: ({ node }) => ({ h: cardHeaderHeight(node) + 34 }),
     createCardBody: (ctx) => {
       if (!ctx.historical) void ctx.drafts.ensureLoaded(ctx.pipelineId, ctx.node.id);
       const hex = extractColorParam(ctx.draft?.value, ctx.node.params);
@@ -378,17 +381,34 @@ export function registerStandardNodeUis() {
   };
   registerNodeUi('text.value@1', {
     inlineInspector: true,
+    cardSize: ({ node, content }) => ({
+      w: 300,
+      h:
+        cardHeaderHeight(node) +
+        textBodyHeight(
+          content?.kind === 'text' ? content.text : extractTextParam(undefined, node.params),
+          true
+        ),
+    }),
     createCardBody: (ctx) => {
       if (ctx.historical) {
+        const text = extractTextParam(undefined, ctx.node.params);
+        if (!text.trim()) {
+          const empty = document.createElement('div');
+          empty.className = 'empty-text';
+          empty.textContent = 'Empty';
+          return empty;
+        }
         const pre = document.createElement('pre');
         pre.className = 'node-content text';
-        pre.textContent = extractTextParam(undefined, ctx.node.params);
+        pre.textContent = text;
         pre.addEventListener('wheel', stopScrollableWheel);
         return pre;
       }
       void ctx.drafts.ensureLoaded(ctx.pipelineId, ctx.node.id);
       const area = document.createElement('textarea') as TextAreaHost;
       area.className = 'card-inline-text';
+      area.placeholder = 'Empty';
       area.setAttribute('aria-label', ctx.node.title);
       area.value = extractTextParam(ctx.draft?.value, ctx.node.params);
       area._ctx = ctx;
@@ -411,7 +431,8 @@ export function registerStandardNodeUis() {
     },
     updateCardBody: (el, ctx) => {
       if (ctx.historical) {
-        el.textContent = extractTextParam(undefined, ctx.node.params);
+        const text = extractTextParam(undefined, ctx.node.params);
+        el.textContent = text.trim() ? text : 'Empty';
         return;
       }
       const area = el as TextAreaHost;
@@ -425,6 +446,7 @@ export function registerStandardNodeUis() {
     createEditor: (ctx) => {
       const area = document.createElement('textarea') as TextAreaHost;
       area.className = ctx.mode === 'card' ? 'card-inline-text' : '';
+      area.placeholder = 'Empty';
       area.setAttribute('aria-label', ctx.node.title);
       area.value = extractTextParam(ctx.draft.value, ctx.node.params);
       area._ctx = ctx;
