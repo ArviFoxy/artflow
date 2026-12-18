@@ -180,8 +180,8 @@ impl NodePack for StandardProviderPack {
   }
 
   fn register(&self, registry: &mut NodeRegistry) {
-    registry.register_provider(google::GoogleImageNode);
-    registry.register_provider(openai::OpenAiImageNode);
+    registry.register_provider(google::GoogleImageNode::new());
+    registry.register_provider(openai::OpenAiImageNode::new());
   }
 }
 

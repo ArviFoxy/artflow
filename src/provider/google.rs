@@ -209,12 +209,31 @@ pub(crate) fn dispatch_google(
   req: &FrozenProviderRequest,
   secret: Option<&str>,
 ) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
+  dispatch_google_with_base(req, secret, None)
+}
+
+fn dispatch_google_with_base(
+  req: &FrozenProviderRequest,
+  secret: Option<&str>,
+  transport_base: Option<&str>,
+) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
   if endpoint_for_model(&req.model).as_deref().ok() != Some(req.endpoint.as_str()) {
     return Err(ProviderDispatchError::LocalError(format!(
       "Endpoint `{}` is not in the fixed Google allowlist",
       req.endpoint
     )));
   }
+
+  let url = match transport_base {
+    Some(base) => {
+      let suffix = req
+        .endpoint
+        .strip_prefix(ALLOWED_HOST)
+        .unwrap_or(&req.endpoint);
+      format!("{}{suffix}", base.trim_end_matches('/'))
+    }
+    None => req.endpoint.clone(),
+  };
 
   let api_key = secret
     .map(str::trim)
@@ -234,7 +253,7 @@ pub(crate) fn dispatch_google(
     .new_agent();
 
   let mut response = agent
-    .post(&req.endpoint)
+    .post(&url)
     .header("x-goog-api-key", api_key.trim())
     .header("content-type", "application/json")
     .send_json(&payload)
@@ -270,7 +289,23 @@ pub(crate) fn dispatch_google(
   parse_response_payload(&raw_bytes)
 }
 
-pub struct GoogleImageNode;
+#[derive(Default)]
+pub struct GoogleImageNode {
+  transport_base: Option<String>,
+}
+
+impl GoogleImageNode {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  #[doc(hidden)]
+  pub fn with_transport_base(base: impl Into<String>) -> Self {
+    Self {
+      transport_base: Some(base.into()),
+    }
+  }
+}
 
 impl ProviderNode for GoogleImageNode {
   fn descriptor(&self) -> NodeDescriptor {
@@ -322,7 +357,7 @@ impl ProviderNode for GoogleImageNode {
     req: &FrozenProviderRequest,
     secret: Option<&str>,
   ) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
-    dispatch_google(req, secret)
+    dispatch_google_with_base(req, secret, self.transport_base.as_deref())
   }
 }
 

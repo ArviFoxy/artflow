@@ -210,9 +210,10 @@ pub fn parse_response_payload(
   })
 }
 
-pub(crate) fn dispatch_openai(
+fn dispatch_openai_with_base(
   req: &FrozenProviderRequest,
   secret: Option<&str>,
+  transport_base: Option<&str>,
 ) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
   let expected_endpoint = endpoint_for_request(!req.input_pngs.is_empty());
   if req.endpoint != expected_endpoint {
@@ -221,6 +222,17 @@ pub(crate) fn dispatch_openai(
       req.endpoint
     )));
   }
+
+  let url = match transport_base {
+    Some(base) => {
+      let suffix = req
+        .endpoint
+        .strip_prefix(ALLOWED_HOST)
+        .unwrap_or(&req.endpoint);
+      format!("{}{suffix}", base.trim_end_matches('/'))
+    }
+    None => req.endpoint.clone(),
+  };
 
   let api_key = secret
     .map(str::trim)
@@ -241,7 +253,7 @@ pub(crate) fn dispatch_openai(
   let mut response = if req.input_pngs.is_empty() {
     let payload = build_request_payload(req);
     agent
-      .post(&req.endpoint)
+      .post(&url)
       .header("authorization", &format!("Bearer {}", api_key.trim()))
       .header("content-type", "application/json")
       .send_json(&payload)
@@ -249,7 +261,7 @@ pub(crate) fn dispatch_openai(
     let boundary = format!("artflow-{}", uuid::Uuid::new_v4().simple());
     let body = build_edits_multipart_payload(req, &boundary);
     agent
-      .post(&req.endpoint)
+      .post(&url)
       .header("authorization", &format!("Bearer {}", api_key.trim()))
       .header("content-type", &format!("multipart/form-data; boundary={boundary}"))
       .send(&body[..])
@@ -298,7 +310,23 @@ pub(crate) fn dispatch_openai(
   Ok(parsed)
 }
 
-pub struct OpenAiImageNode;
+#[derive(Default)]
+pub struct OpenAiImageNode {
+  transport_base: Option<String>,
+}
+
+impl OpenAiImageNode {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  #[doc(hidden)]
+  pub fn with_transport_base(base: impl Into<String>) -> Self {
+    Self {
+      transport_base: Some(base.into()),
+    }
+  }
+}
 
 impl ProviderNode for OpenAiImageNode {
   fn descriptor(&self) -> NodeDescriptor {
@@ -351,6 +379,6 @@ impl ProviderNode for OpenAiImageNode {
     req: &FrozenProviderRequest,
     secret: Option<&str>,
   ) -> std::result::Result<ProviderResponse, ProviderDispatchError> {
-    dispatch_openai(req, secret)
+    dispatch_openai_with_base(req, secret, self.transport_base.as_deref())
   }
 }
