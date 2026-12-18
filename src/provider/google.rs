@@ -1,8 +1,8 @@
 use crate::error::{ArtflowError, Result};
 use crate::graph::{ExecutionClass, NodeDescriptor, ResolvedNode, SocketSpec};
 use crate::provider::{
-  FrozenProviderRequest, GOOGLE_IMAGE_NODE_TYPE, ProviderAdapter, ProviderContext,
-  ProviderDispatchError, ProviderNode, ProviderResponse, redact_secret,
+  FrozenProviderRequest, GOOGLE_IMAGE_NODE_TYPE, MAX_PROVIDER_RESPONSE_BYTES, ProviderAdapter,
+  ProviderContext, ProviderDispatchError, ProviderNode, ProviderResponse, redact_secret,
 };
 use crate::value::{ImageData, Value, ValueType, canonical_json_bytes, sha256_hex};
 use base64::Engine as _;
@@ -248,6 +248,8 @@ pub(crate) fn dispatch_google(
   let status = response.status().as_u16();
   let raw_bytes = response
     .body_mut()
+    .with_config()
+    .limit(MAX_PROVIDER_RESPONSE_BYTES)
     .read_to_vec()
     .map_err(|e| ProviderDispatchError::UnknownOutcome {
       message: sanitize_error(

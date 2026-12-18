@@ -1,8 +1,8 @@
 use crate::error::{ArtflowError, Result};
 use crate::graph::{ExecutionClass, NodeDescriptor, ResolvedNode, SocketSpec};
 use crate::provider::{
-  FrozenProviderRequest, OPENAI_IMAGE_NODE_TYPE, ProviderContext, ProviderDispatchError,
-  ProviderNode, ProviderResponse, redact_secret,
+  FrozenProviderRequest, MAX_PROVIDER_RESPONSE_BYTES, OPENAI_IMAGE_NODE_TYPE, ProviderContext,
+  ProviderDispatchError, ProviderNode, ProviderResponse, redact_secret,
 };
 use crate::value::{ImageData, Value, ValueType, canonical_json_bytes, sha256_hex};
 use base64::Engine as _;
@@ -269,6 +269,8 @@ pub(crate) fn dispatch_openai(
   let status = response.status().as_u16();
   let raw_bytes = response
     .body_mut()
+    .with_config()
+    .limit(MAX_PROVIDER_RESPONSE_BYTES)
     .read_to_vec()
     .map_err(|e| ProviderDispatchError::UnknownOutcome {
       message: redact_secret(

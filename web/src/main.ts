@@ -581,6 +581,18 @@ export class ArtflowApp extends LitElement {
     `;
   }
 
+  private transferMobileFocusIfCanvasHidden() {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !active.closest('.canvas-wrap')) return;
+    const wrap = this.querySelector<HTMLElement>('.canvas-wrap');
+    if (wrap && wrap.clientWidth > 0) return;
+    active.blur();
+    const target = this.querySelector<HTMLElement>(
+      '.sidebar textarea, .sidebar input:not([type="range"]), .sidebar .cm-content, .sidebar .panel-top button'
+    );
+    target?.focus();
+  }
+
   private selectNode(id: string | null) {
     if (id === this.selectedNodeId && this.sidebarTab === 'inspector') return;
     this.selectedNodeId = id;
@@ -591,6 +603,7 @@ export class ArtflowApp extends LitElement {
     void this.updateComplete.then(() => {
       const panel = this.querySelector('.panel-body');
       if (panel) panel.scrollTop = 0;
+      if (id) this.transferMobileFocusIfCanvasHidden();
       const n = id && this.layout?.nodes[id];
       if (n) this.viewport.reveal(n);
     });
@@ -1176,6 +1189,9 @@ ${JSON.stringify(
             @click=${() => {
               this.selectedNodeId = null;
               this.sidebarTab = this.sidebarTab === 'history' ? 'inspector' : 'history';
+              if (this.sidebarTab === 'history') {
+                void this.updateComplete.then(() => this.transferMobileFocusIfCanvasHidden());
+              }
             }}
           >
             <svg
